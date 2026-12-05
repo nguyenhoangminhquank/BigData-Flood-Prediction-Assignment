@@ -1,4 +1,5 @@
 --
+venv_wsl/
 venv/
 __pycache__/
 *.pyc

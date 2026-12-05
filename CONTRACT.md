@@ -110,7 +110,7 @@ Mỗi bản tin là **một lần đo trong một ngày của một trạm**, đ
 | `rainfall_mm` | double | Không | Lượng mưa ngày t. **Không gắn nhiễu** | ✅ |
 | `rainfall_forecast_next` | double | Có | Lượng mưa "dự báo" ngày t+1 (phục vụ kịch bản B). Null ở ngày cuối của chuỗi | ✅ |
 | `soil_moisture_percent` | double | Không | Độ ẩm đất (đặc trưng cho mô hình) | ✅ |
-| `monsoon_season` | int (0/1) | Không | Mùa gió | ⏳ Chờ TV3 |
+| `monsoon_season` | int (0/1) | Không | Mùa gió | ✅ `monsoon_season` khớp `month BETWEEN 6 AND 10`, `flood-alerts`: giữ nguyên 6 trường ở mục `4.1` |
 | `water_level_m` | double | **Có** | Mực nước **đã gắn nhiễu / lỗi**. Null khi mất gói | ✅ |
 
 **Không có trong bản tin**:

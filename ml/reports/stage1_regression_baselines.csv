@@ -1,0 +1,5 @@
+Model,Split,n,RMSE,MAE,R2_NSE,RMSE_top5pct,p95_level_m
+Persistence,Val,54800,7.3864,2.064,-0.5626,23.5198,9.0
+Persistence,Test,54800,7.3281,2.0668,-0.5732,23.2566,9.05
+Climatology,Val,54800,5.2442,1.5661,0.2123,22.3463,9.0
+Climatology,Test,54800,5.1666,1.5581,0.218,22.0573,9.05
