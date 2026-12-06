@@ -12,20 +12,26 @@ from ml.config import (
     VAL_START_YEAR,
 )
 
+import os
 
 def create_local_spark(app_name: str = "flood-ml-local") -> SparkSession:
-    spark = (
-        SparkSession.builder
-        .appName(app_name)
-        .master("local[*]")
-        .config("spark.sql.session.timeZone", TIMEZONE)
-        .config("spark.sql.shuffle.partitions", "16")
-        .config("spark.driver.memory", "4g")
-        .getOrCreate()
-    )
+    """
+    - Chạy bằng `python -m ...` (laptop TV3): chế độ local, 4 GB, UTC.
+    - Chạy bằng `spark-submit` (cụm Docker): KHÔNG đặt gì, dùng spark-defaults.conf của cụm.
+      (spark-submit đặt biến PYSPARK_GATEWAY_PORT cho tiến trình Python; lúc này JVM đã chạy
+       nên master/driver.memory đặt trong code cũng không còn tác dụng.)
+    """
+    builder = SparkSession.builder.appName(app_name)
+    if "PYSPARK_GATEWAY_PORT" not in os.environ:
+        builder = (
+            builder.master("local[*]")
+                   .config("spark.sql.session.timeZone", TIMEZONE)
+                   .config("spark.sql.shuffle.partitions", "16")
+                   .config("spark.driver.memory", "4g")
+        )
+    spark = builder.getOrCreate()
     spark.sparkContext.setLogLevel("WARN")
     return spark
-
 
 def detect_csv_separator(csv_path: Path) -> str:
     with open(csv_path, "r", encoding="utf-8") as f:
