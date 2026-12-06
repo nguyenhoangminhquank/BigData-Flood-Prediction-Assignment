@@ -64,10 +64,13 @@ Nguồn: ASIA_FLOOD_25YEAR_DATASET, file `station_daily_data_full.csv`: 50 trạ
 CSV station_daily_data_full.csv  (dữ liệu "thật")
       │
       ▼
-[Producer Python]  ← thêm nhiễu, gai, mất gói, lỗi cảm biến (seed 42)
-      │   JSON: station_id, event_time, sent_at, rainfall_mm,
-      │         rainfall_forecast_next, soil_moisture_percent, water_level_m
-      │   (nhãn lỗi ghi riêng ra file ground truth, KHÔNG gửi kèm bản tin)
+[Module sinh nhiễu common/noise.py]  ← nhiễu Gauss, spike, missing, dropout, stuck, drift (seed 42)
+      │   data/noisy/v1/readings.parquet      (số đo cảm biến)
+      │   data/noisy/v1/ground_truth.parquet  (đáp án lỗi, KHÔNG gửi vào Kafka)
+      ▼
+[Producer Python]  ← kiểm tra JSON Schema, gửi theo nhịp (1 giây = 1 ngày)
+      │   JSON: message_id, station_id, event_time, sent_at, rainfall_mm,
+      │         rainfall_forecast_next, soil_moisture_percent, monsoon_season, water_level_m
       ▼
 [Kafka]  topic: sensor-raw  (key = station_id, 5 partition)
       │
@@ -84,7 +87,8 @@ CSV station_daily_data_full.csv  (dữ liệu "thật")
 
 | Thành phần | Vai trò |
 |---|---|
-| Producer (Python) | Đọc CSV, gắn nhiễu và lỗi cảm biến, gửi bản tin JSON vào Kafka theo nhịp tăng tốc (ví dụ 1 giây = 1 ngày) |
+| Module sinh nhiễu (`common/noise.py`) | Đọc CSV, gắn nhiễu và lỗi cảm biến theo `noise_config.yaml`, ghi dữ liệu nhiễu và ground truth ra Parquet. Chạy trong container Spark (pandas) |
+| Producer (`producer/producer.py`) | Đọc Parquet nhiễu, kiểm tra từng bản tin với JSON Schema, gửi vào Kafka theo nhịp tăng tốc (ví dụ 1 giây = 1 ngày). Chạy trên máy (venv) |
 | Kafka | Tầng tiếp nhận: tách rời nguồn và nơi xử lý, làm bộ đệm, giữ thứ tự theo trạm, cho phép phát lại |
 | Spark Structured Streaming | Xử lý luồng: kiểm tra schema, Kalman filter, tạo đặc trưng, dự báo, phát cảnh báo |
 | PostgreSQL | Lưu kết quả để dashboard truy vấn |
@@ -106,7 +110,7 @@ bigdata-floodPrediction/
 ├── requirements.txt          # thư viện Python của dự án (venv trên máy)
 ├── data/                     # KHÔNG đưa lên Git
 │   ├── raw/                  # CSV gốc, stations_clean.csv
-│   ├── noisy/                # dữ liệu nhiễu + ground truth (Parquet)
+│   ├── noisy/v1/             # readings.parquet + ground_truth.parquet (sinh bằng common/noise.py)
 │   └── lake/                 # bronze / silver / gold (Parquet), _checkpoints/ của Spark Streaming
 ├── infra/
 │   ├── postgres/init/        # script khởi tạo database (chạy khi volume còn rỗng)
@@ -118,8 +122,14 @@ bigdata-floodPrediction/
 │       └── dashboards/
 │           ├── provider.yaml     # nơi Grafana tìm file dashboard
 │           └── json/             # các dashboard (.json) xuất từ Grafana
-├── common/                   # code dùng chung: schema, module nhiễu
-├── producer/                 # Producer và script thử Kafka          (TV1)
+├── common/                   # code dùng chung                       (TV1)
+│   ├── noise_config.yaml     # tham số sinh nhiễu (phiên bản, seed, tỷ lệ lỗi)
+│   ├── noise.py              # module sinh dữ liệu nhiễu + ground truth
+│   └── schemas/
+│       └── sensor_raw.v1.json  # JSON Schema của bản tin sensor-raw
+├── producer/                 # (TV1)
+│   ├── producer.py           # phát lại dữ liệu nhiễu vào Kafka
+│   └── kafka_smoke_test.py   # thử gửi/nhận Kafka
 ├── streaming/                # job Spark (batch + Structured Streaming) (TV1, nhúng Kalman của TV2)
 ├── notebooks/                # EDA, Kalman                           (TV2)
 └── ml/                       # đặc trưng, huấn luyện, đánh giá, dự báo (TV3)
@@ -162,7 +172,8 @@ bigdata-floodPrediction/
 | Topic, partition | Topic chia thành nhiều partition để xử lý song song. Số partition quyết định mức song song tối đa khi đọc |
 | Key và thứ tự | Bản tin **cùng key** luôn vào **cùng partition** và giữ thứ tự **trong partition**. Kafka **không** giữ thứ tự giữa các partition. Key = `station_id` để Kalman nhận dữ liệu từng trạm đúng thứ tự |
 | Định danh bản tin | Một bản tin được định danh duy nhất bởi (topic, partition, offset); key chỉ là nhãn dùng để chọn partition và có thể lặp lại. Offset là định danh **kỹ thuật**: bản tin gửi lại sẽ có offset mới |
-| Producer | `produce()` chỉ đưa bản tin vào hàng đợi và gửi theo lô (batching); `flush()` chờ mọi bản tin được xác nhận; callback `on_delivery` cho biết bản tin đã tới nơi chưa |
+| Producer | `produce()` chỉ đưa bản tin vào hàng đợi và gửi theo lô (batching); `poll()` xử lý các xác nhận đã về; `flush()` chờ mọi bản tin được xác nhận; callback `on_delivery` cho biết bản tin đã tới nơi chưa |
+| Cấu hình Producer của dự án | `acks=all`: chỉ coi là thành công khi broker đã ghi xong. `enable.idempotence=true`: khi lỗi mạng khiến Producer gửi lại, Kafka nhận ra và không ghi trùng. `linger.ms=20`: chờ tối đa 20 ms để gom bản tin thành lô |
 | Consumer group, offset, lag | Mỗi nhóm tự ghi nhớ **offset** đã đọc tới; khởi động lại thì đọc tiếp từ đó. **Lag** = số bản tin còn chưa đọc; lag tăng liên tục nghĩa là bên xử lý không theo kịp |
 | `__consumer_offsets` | Topic nội bộ (mặc định 50 partition) nơi Kafka lưu offset của các nhóm; tạo tự động khi có nhóm đầu tiên |
 | Replication | Cụm 1 broker nên replication = 1, không có dự phòng. Cụm thật thường dùng 3 broker, replication 3 |
@@ -188,7 +199,11 @@ bigdata-floodPrediction/
 | Khái niệm | Nội dung |
 |---|---|
 | `event_time` và `sent_at` | `event_time`: thời điểm đo, dùng cho xử lý theo thời gian và watermark. `sent_at`: thời điểm gửi, dùng để đo **độ trễ đầu–cuối** (`ingested_at − sent_at`) |
-| Giả lập cảm biến IoT | `river_level_m` được coi là giá trị thật; Producer gắn nhiễu Gauss và các loại lỗi `spike`, `missing`, `dropout`, `stuck`, `drift` |
+| Giả lập cảm biến IoT | `river_level_m` được coi là giá trị thật; module `common/noise.py` gắn nhiễu Gauss và các loại lỗi `spike`, `missing`, `dropout`, `stuck`, `drift`, rồi Producer phát lại dữ liệu đã gắn nhiễu |
+| Cách sinh nhiễu | Hai bước: (1) **đặt lịch lỗi**: lỗi dài (drift, dropout, stuck) mỗi năm 1 đợt, nằm trọn trong năm; lỗi một ngày (spike, missing) đặt vào ngày trống; các đợt cách nhau ≥ 1 ngày nên mỗi ngày có tối đa một nhãn lỗi; (2) **sinh giá trị**: cộng nhiễu Gauss σ = 5 × (1 − `data_quality_score` của ngày) cho mọi ngày, rồi áp từng loại lỗi. Ngày mất số liệu **giữ dòng**, giá trị `null`. Tham số chi tiết: [CONTRACT.md](CONTRACT.md) mục 6.1 |
+| Tái lập dữ liệu | Seed riêng cho mỗi trạm (`[42, chỉ số trạm]`): chạy lại ở bất kỳ máy nào cũng ra đúng một bộ dữ liệu, không phụ thuộc thứ tự xử lý. Vì vậy `data/` không cần đưa lên Git |
+| `rainfall_forecast_next` | **Đầu vào** giả lập dự báo mưa ngày mai từ cơ quan khí tượng, **không** phải đầu ra của mô hình. Dataset không có dự báo thời tiết nên dùng lượng mưa thật ngày t+1 (dự báo hoàn hảo, cận trên của kịch bản B) |
+| Phát lại (replay) | Producer chỉ phát giai đoạn vận hành 25/12/2021 → 31/12/2024 (tập test cộng 7 ngày làm nóng). Train/validation được xử lý theo lô từ Parquet. Nhịp gửi giữ bằng đồng hồ `time.monotonic()`: đo thời gian gửi một ngày, chỉ ngủ phần còn lại |
 | Ground truth | Nhãn lỗi được ghi ra file riêng, **không gửi kèm bản tin**. Bộ lọc làm việc "mù"; ground truth chỉ dùng ở cuối để chấm điểm (RMSE, Precision/Recall), nối với kết quả theo `message_id` |
 | Kalman filter | Vừa **làm sạch** (nhiễu, spike, mất gói) vừa **phát hiện bất thường** qua innovation (stuck, drift, dropout). Dùng lượng mưa làm biến điều khiển, nên chỉ gắn nhiễu cho mực nước |
 | Bronze / Silver / Gold | Kiến trúc medallion: Bronze = dữ liệu thô; Silver = đã làm sạch, đã lọc; Gold = đã tổng hợp, dự báo, sẵn sàng cho dashboard |
@@ -295,7 +310,11 @@ python --version            # phải là 3.11.x
 pip install -r requirements.txt
 ```
 
+`requirements.txt` gồm `confluent-kafka` (Producer), `pandas`, `pyarrow` (đọc Parquet, cùng phiên bản với image Spark) và `jsonschema` (kiểm tra bản tin). Kiểm tra: `python -c "import pandas, pyarrow, jsonschema, confluent_kafka; print('ok')"`.
+
 Nếu PowerShell chặn chạy script: `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`. Trong VS Code: `Ctrl+Shift+P` → **Python: Select Interpreter** → chọn `venv\Scripts\python.exe`.
+
+Thư mục `venv\Scripts\` có nhiều file kích hoạt cho từng loại terminal: `Activate.ps1` (PowerShell), `activate.bat` (Command Prompt), `activate` (Git Bash). Kích hoạt chỉ đưa `venv\Scripts` lên đầu `PATH` và thêm `(venv)` vào dấu nhắc; có thể dùng venv mà không kích hoạt bằng cách gọi thẳng `.\venv\Scripts\python.exe`.
 
 ### 6.3. Hạ tầng được xây dựng
 
@@ -457,6 +476,13 @@ Grafana:
   - Spark: http://localhost:8080 (cụm), http://localhost:4040 (job đang chạy).
 - **Thử nghiệm Kafka**: chỉ dùng topic `sandbox`.
 - Trước khi chạy job Spark mới, xem http://localhost:8080: cụm chỉ chạy **một ứng dụng tại một thời điểm**.
+- **Sinh dữ liệu nhiễu** (mỗi người tự chạy một lần sau khi đặt CSV gốc vào `data/raw/`; kết quả giống hệt nhau nhờ seed cố định):
+
+  ```powershell
+  docker exec spark-master python3 /opt/app/common/noise.py
+  ```
+
+  Kết quả: `data/noisy/v1/readings.parquet` và `ground_truth.parquet`, kèm báo cáo tỷ lệ lỗi (khoảng 11,7% ngày bất thường) và 3 phép kiểm tra phải ra `True`/hợp lệ. Xem thử một trạm, không ghi file: thêm `--station ASIA_0001`.
 
 ### 7.2. Cho người làm dashboard (TV2)
 
@@ -489,6 +515,12 @@ ORDER BY event_time;
 - `FloodDB` dùng user **chỉ đọc**: panel chỉ dùng `SELECT`.
 - Dùng **biến dashboard** (Dashboard settings → Variables, kiểu *Query*: `SELECT station_id FROM stations ORDER BY 1`) để chọn trạm thay vì viết cứng mã trạm trong SQL.
 
+**Đánh giá Kalman với ground truth** (`data/noisy/v1/ground_truth.parquet`):
+
+- Độ sạch sau lọc: so `level_filtered` với `level_true` (RMSE), trước lọc là so `level_noisy` với `level_true`.
+- Phát hiện lỗi: so `fault_flag` với `fault_type` (Precision/Recall **theo từng loại lỗi**) và theo `fault_id` (bắt được bao nhiêu **đợt** lỗi).
+- Tham số Kalman (R, Q, ngưỡng) ước lượng từ dữ liệu train; **không** điền thẳng các giá trị trong `noise_config.yaml` vào bộ lọc, vì ngoài thực tế không ai biết trước đặc tính nhiễu.
+
 ### 7.3. Cho người làm mô hình (TV3) và kiểm thử module `ml/`
 
 **Nguyên tắc:** huấn luyện **offline** trên máy cá nhân, dự báo **online** trên cụm ([CONTRACT.md](CONTRACT.md) mục 2.4, 7.1).
@@ -504,6 +536,22 @@ ORDER BY event_time;
 - Hàm tạo SparkSession của `ml/` tự nhận biết: chạy bằng `python` trực tiếp thì dùng chế độ local (4 GB); chạy bằng `spark-submit` thì dùng cấu hình của cụm.
 - Mỗi lần cập nhật `ml/artifacts/`: commit cả thư mục, TV1 chạy kiểm thử chấp nhận trên cụm rồi mới merge vào `main`.
 - Dự báo và cảnh báo trong pipeline được ghi vào `predictions`, `flood_alerts` và topic `flood-alerts` theo [CONTRACT.md](CONTRACT.md) mục 4.1, 8; ghi bằng `ON CONFLICT`. Topic `flood-alerts` chỉ nhận kịch bản B.
+- **Thí nghiệm trên dữ liệu nhiễu:** nối `readings.parquet` với `ground_truth.parquet` theo (`station_id`, `event_time`); đầu vào là `water_level_m`, nhãn là `level_true` và `flood_event_occurred` ([CONTRACT.md](CONTRACT.md) mục 5.1).
+
+### 7.4. Producer: phát dữ liệu cảm biến vào Kafka (TV1)
+
+Chạy trên máy, trong venv, từ thư mục gốc dự án. Cần có `data/noisy/v1/readings.parquet` (mục 7.1).
+
+| Việc | Lệnh |
+|---|---|
+| Chạy thử 3 ngày vào `sandbox` | `python producer/producer.py --topic sandbox --start 2022-01-01 --end 2022-01-03` |
+| Chạy thật vào `sensor-raw` (cùng lúc với job streaming) | `python producer/producer.py` |
+| Chạy nhanh hơn | thêm `--days-per-sec 10` |
+
+- Mặc định phát 25/12/2021 → 31/12/2024 (1.103 ngày, 55.150 bản tin), 1 ngày/giây (khoảng 18 phút). Dừng giữa chừng bằng `Ctrl+C`: Producer vẫn gửi nốt hàng đợi và in tổng kết.
+- Kết thúc đúng: `Kết thúc: xác nhận N | lỗi gửi 0 | sai schema 0 | còn trong hàng đợi 0`.
+- Kiểm tra trên Kafka UI (Topics → tên topic → Messages): key là mã trạm, value đủ 10 trường; tìm `"water_level_m":null` để thấy bản tin mất số liệu. Số bản tin theo partition: `kafka-get-offsets.sh` (mục 9).
+- Chưa chạy vào `sensor-raw` khi chưa có job streaming: Kafka không có volume, `docker compose down` là mất hết bản tin.
 
 ---
 
@@ -624,6 +672,26 @@ docker compose logs -f spark-worker
 
 Job streaming: xóa thư mục `data/lake/_checkpoints/<tên-job>/` khi muốn đọc lại topic từ đầu (dữ liệu sẽ bị ghi lại nếu đích không idempotent).
 
+### Dữ liệu nhiễu và Producer
+
+```powershell
+# Sinh dữ liệu nhiễu + ground truth (trong container)
+docker exec spark-master python3 /opt/app/common/noise.py
+
+# Xem thử một trạm, không ghi file
+docker exec spark-master python3 /opt/app/common/noise.py --station ASIA_0001
+
+# Kiểm tra file Parquet đọc được từ venv
+python -c "import pandas as pd; r=pd.read_parquet('data/noisy/v1/readings.parquet'); print(r.shape); print(r.dtypes)"
+
+# Kiểm tra JSON Schema hợp lệ
+python -c "import json, jsonschema; jsonschema.Draft202012Validator.check_schema(json.load(open('common/schemas/sensor_raw.v1.json', encoding='utf-8'))); print('ok')"
+
+# Producer: thử vào sandbox / chạy thật
+python producer/producer.py --topic sandbox --start 2022-01-01 --end 2022-01-03
+python producer/producer.py
+```
+
 ### Grafana
 
 ```powershell
@@ -649,6 +717,7 @@ docker compose logs grafana | Select-String -Pattern "provisioning|datasource|er
 | Container tự tắt, log báo thiếu bộ nhớ | RAM cấp cho Docker không đủ | Tăng `memory` trong `.wslconfig` (mục 6.1) |
 | Script `.sh` báo `$'\r': command not found` hoặc `bad interpreter` | File `.sh` có ký tự xuống dòng CRLF của Windows | Trong VS Code bấm **CRLF** ở thanh trạng thái → **LF**, lưu lại. Kiểm tra `.gitattributes` có `*.sh text eol=lf` |
 | VS Code vẫn hiện Python 3.14 | Chưa chọn interpreter của venv | `Ctrl+Shift+P` → *Python: Select Interpreter* → `venv\Scripts\python.exe`, mở terminal mới |
+| `DtypeWarning: Columns (...) have mixed types` khi đọc CSV gốc bằng pandas | Vài cột không dùng (tọa độ, tên…) có kiểu lẫn lộn | Không ảnh hưởng; đọc với `low_memory=False` và chỉ lấy cột cần (`usecols`) |
 
 ### Kafka
 
@@ -657,6 +726,9 @@ docker compose logs grafana | Select-String -Pattern "provisioning|datasource|er
 | Python trên máy không kết nối được Kafka | Dùng nhầm cổng nội bộ | Từ máy dùng `localhost:9094`; `kafka:9092` chỉ dùng trong Docker |
 | `UNKNOWN_TOPIC_OR_PARTITION` | Gõ sai tên topic (đã tắt tự tạo topic) | Kiểm tra tên bằng lệnh `--list` |
 | Topic rỗng sau khi bật lại hệ thống | Kafka không có volume, `down` xóa hết bản tin | Gửi lại dữ liệu (ví dụ `python producer\kafka_smoke_test.py` cho `sandbox`) |
+| Producer đứng yên hoặc in `[LỖI GỬI] ... Message timed out` | Kafka chưa chạy hoặc chưa healthy | `docker compose ps -a`, chờ `kafka` healthy rồi chạy lại |
+| Producer in `[SAI SCHEMA] ...` | Bản tin không khớp `sensor_raw.v1.json` (thiếu trường, sai kiểu, giá trị âm…) | Bản tin đó không được gửi. Kiểm tra dữ liệu nhiễu hoặc hàm `to_message`; schema là nguồn sự thật, chỉ sửa khi đổi CONTRACT mục 3 |
+| `FileNotFoundError: data/noisy/v1/readings.parquet` | Chưa sinh dữ liệu nhiễu, hoặc chạy Producer không ở thư mục gốc dự án | Chạy `common/noise.py` (mục 7.1); `cd` về thư mục gốc dự án |
 
 ### PostgreSQL
 
@@ -752,5 +824,7 @@ Sao lưu trước khi chạy `docker compose down -v` hoặc trước các thay 
 - **Trước khi chạy job mới**, xem http://localhost:8080 để chắc không còn ứng dụng cũ bị treo.
 - **Module thư viện không tự tạo SparkSession**; code chạy trên cụm không đặt `master`, `spark.driver.memory`, `spark.sql.*` (nguồn cấu hình duy nhất là `spark-defaults.conf`).
 - **`ml/artifacts/` chỉ thay đổi kèm kiểm thử chấp nhận** trên cụm (mục 7.3).
+- **Tham số nhiễu chỉ sửa trong `common/noise_config.yaml`**; đổi tham số thì tăng `version` để dữ liệu ghi ra thư mục mới, và ghi rõ phiên bản nhiễu khi báo cáo kết quả.
+- **Bản tin gửi vào Kafka phải qua kiểm tra JSON Schema** (`common/schemas/`); đổi schema là đổi CONTRACT.
 - **Script `.sh` luôn ở dạng LF**; script khởi tạo viết idempotent (chạy lại nhiều lần vẫn an toàn).
 - **Dashboard Grafana luôn được xuất JSON** vào `infra/grafana/provisioning/dashboards/json/` và commit; panel chỉ dùng `SELECT`.

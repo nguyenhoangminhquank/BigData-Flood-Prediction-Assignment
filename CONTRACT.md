@@ -1,7 +1,7 @@
 # Hợp đồng giao diện (Interface Contract)
 
 Dự án: **Dự báo mực nước và nguy cơ ngập lụt từ dữ liệu cảm biến IoT**
-Phiên bản: **v0.4**
+Phiên bản: **v0.5**
 
 Tài liệu này quy định dữ liệu trao đổi giữa các thành phần của hệ thống và giữa các thành viên. Mọi thay đổi phải được cập nhật vào đây và thông báo cho cả nhóm **trước khi** sửa code.
 
@@ -38,6 +38,7 @@ Toàn bộ hạ tầng khởi chạy bằng `docker compose up -d` từ thư m�
 | Kafka UI | `provectuslabs/kafka-ui:v0.7.2` |
 | PostgreSQL | `postgres:16` |
 | Python (môi trường ảo của dự án) | **3.11** (PySpark 3.5 chưa hỗ trợ Python mới hơn) |
+| Thư viện Python trong venv (`requirements.txt`) | `confluent-kafka` (Producer), `pandas==2.2.3`, `pyarrow==17.0.0` (đọc Parquet, cùng phiên bản với image Spark), `jsonschema==4.23.0` (kiểm tra bản tin) |
 | Spark (standalone: 1 master + 1 worker) | Image riêng `floodprediction/spark:3.5.3`, build từ `apache/spark:3.5.3-scala2.12-java17-python3-ubuntu` (`infra/spark/Dockerfile`) |
 | Python **bên trong** image Spark | 3.10 |
 | Thư viện Python trong image Spark | `numpy==1.26.4`, `pandas==2.2.3`, `pyarrow==17.0.0`, `psycopg2-binary==2.9.9`, `pyyaml==6.0.2` |
@@ -116,7 +117,7 @@ Mỗi bản tin là **một lần đo trong một ngày của một trạm**, đ
 | `event_time` | string (ISO 8601, UTC) | Không | **Thời điểm đo** (ngày trong dữ liệu). Dùng cho xử lý theo thời gian và watermark | ✅ |
 | `sent_at` | string (ISO 8601, UTC, ms) | Không | **Thời điểm Producer gửi** (giờ thật). Dùng để đo độ trễ đầu–cuối | ✅ |
 | `rainfall_mm` | double | Không | Lượng mưa ngày t. **Không gắn nhiễu** | ✅ |
-| `rainfall_forecast_next` | double | Có | Lượng mưa "dự báo" ngày t+1 (phục vụ kịch bản B). Null ở ngày cuối của chuỗi | ✅ |
+| `rainfall_forecast_next` | double | Có | Lượng mưa "dự báo" ngày t+1 (phục vụ kịch bản B). Là **đầu vào** giả lập bản tin dự báo thời tiết từ nguồn bên ngoài, **không** phải đầu ra của mô hình. Trong noise v1 bằng **lượng mưa thật ngày t+1** (dự báo hoàn hảo, cận trên của kịch bản B). Null ở ngày cuối của chuỗi | ✅ |
 | `soil_moisture_percent` | double | Không | Độ ẩm đất (đặc trưng cho mô hình) | ✅ |
 | `monsoon_season` | int (0/1) | Không | Mùa gió; trong dữ liệu gốc bằng 1 đúng khi tháng ∈ [6, 10] ở mọi trạm. Gửi kèm bản tin; nếu thiếu, `ml/inference.py` tự suy ra từ tháng | ✅ |
 | `water_level_m` | double | **Có** | Mực nước **đã gắn nhiễu / lỗi**. Null khi mất gói | ✅ |
@@ -144,14 +145,28 @@ Mỗi bản tin là **một lần đo trong một ngày của một trạm**, đ
 }
 ```
 
-### 3.1. Kiểm tra schema ⏳ (TV1, thực hiện ở bước Producer và Spark Streaming)
+### 3.1. Kiểm tra schema (Producer ✅, Spark ⏳ bước 8)
 
 Kafka không tự kiểm tra nội dung bản tin, nên schema được thực thi ở hai đầu:
 
 - **Schema máy đọc được:** `common/schemas/sensor_raw.v1.json` (chuẩn JSON Schema), là nguồn sự thật duy nhất cho mục 3.
-- **Producer** kiểm tra từng bản tin với schema trước khi gửi; bản tin sai bị báo lỗi tại nguồn.
+- **Producer** ✅ kiểm tra từng bản tin với schema (JSON Schema draft 2020-12, `jsonschema`) trước khi gửi; bản tin sai **không được gửi**, Producer in `[SAI SCHEMA]` và đếm số bản tin sai.
+- Schema quy định: đủ 10 trường (trường null được vẫn phải có mặt, mang giá trị `null`); không có trường lạ; chỉ `water_level_m` và `rainfall_forecast_next` được null; định dạng `station_id`, `message_id`, thời gian ISO 8601 UTC; `rainfall_mm`, `water_level_m` ≥ 0; `soil_moisture_percent` ∈ [0, 100]; `monsoon_season` ∈ {0, 1}; `schema_version` = 1.
 - **Spark** parse theo schema; bản tin không parse được đưa vào vùng **cách ly** (dead-letter), không làm dừng pipeline.
 - Schema Registry (kiểm tra ngay tại Kafka) đưa vào hướng phát triển.
+
+### 3.2. Producer ✅ (TV1, `producer/producer.py`)
+
+| Quy định | Nội dung |
+|---|---|
+| Nguồn | `data/noisy/<version>/readings.parquet` (mục 5.1) |
+| Chạy ở đâu | Trên máy, trong venv; kết nối `localhost:9094`. Producer đóng vai thiết bị IoT bên ngoài cụm xử lý |
+| Đích | Topic `sensor-raw` (thử nghiệm: `--topic sandbox`), key = `station_id` |
+| Khoảng phát mặc định | **25/12/2021 → 31/12/2024**: tập test 2022–2024 cộng 7 ngày làm nóng để tầng Gold có đủ lịch sử 7 ngày từ 01/01/2022. Train/validation do TV2, TV3 xử lý theo lô trực tiếp từ Parquet |
+| Nhịp phát | Mỗi "ngày giả lập" gửi 50 bản tin (1 bản tin/trạm), rồi chờ theo `--days-per-sec` (mặc định 1 ngày/giây) |
+| `sent_at` | Gắn lúc gửi (giờ thật, UTC, mili giây) |
+| Độ tin cậy | `acks=all` (broker ghi xong mới tính là thành công), `enable.idempotence=true` (gửi lại khi lỗi mạng không tạo bản tin trùng trong Kafka); kết thúc bằng `flush()` |
+| Chạy lại | Mỗi lần chạy lại Producer, bản tin được gửi thêm một lần (offset mới). Phía database chống trùng nhờ khóa chính (mục 8.4) |
 
 ---
 
@@ -196,7 +211,8 @@ Kafka không tự kiểm tra nội dung bản tin, nên schema được thực t
 
 ## 5. File ground truth (đánh giá lỗi cảm biến) ✅
 
-- Do module nhiễu (TV1) sinh ra cùng file Parquet nhiễu, ở `data/noisy/`.
+- Do module nhiễu `common/noise.py` (TV1) sinh ra cùng file bản tin, ở `data/noisy/<version>/ground_truth.parquet` (hiện tại `v1`). Ai chạy lại cũng ra kết quả giống hệt nhờ seed cố định:
+  `docker exec spark-master python3 /opt/app/common/noise.py`
 - **Chỉ dùng để đánh giá**; không bao giờ đưa vào luồng Kafka hay làm đầu vào mô hình.
 - Khi đánh giá: nối (join) với kết quả tầng Silver theo `message_id`, rồi so `level_filtered` với `level_true` (RMSE) và `fault_flag` với `fault_type` (Precision/Recall).
 
@@ -209,7 +225,8 @@ Kafka không tự kiểm tra nội dung bản tin, nên schema được thực t
 | `flood_event_occurred` | int (0/1) | Nhãn ngập gốc. Dùng làm nhãn khi huấn luyện/đánh giá mô hình trên dữ liệu nhiễu hoặc đã lọc |
 | `level_noisy` | double (null được) | Giá trị đã gửi đi trong bản tin |
 | `fault_type` | string | Một trong các giá trị ở mục 6 |
-| `fault_id` | string (null được) | Mã của một **đợt lỗi** (ví dụ một đợt `stuck` kéo dài 10 ngày), để đánh giá theo sự kiện. Null khi `fault_type = none` |
+| `fault_id` | string (null được) | Mã của một **đợt lỗi** (ví dụ `ASIA_0001_stuck_03`, một đợt `stuck` kéo dài 10 ngày), để đánh giá theo sự kiện. Null khi `fault_type = none` |
+| `noise_version` | string | Phiên bản bộ tham số nhiễu đã sinh ra dữ liệu (`v1`) |
 
 **Quy tắc cho dữ liệu nhiễu và ground truth ✅** (code đặc trưng của `ml/` đếm cửa sổ theo số dòng, nên phải tuân thủ):
 
@@ -218,6 +235,21 @@ Kafka không tự kiểm tra nội dung bản tin, nên schema được thực t
 - Mỗi dòng mang tối đa một `fault_type`; các đợt lỗi không chồng lên nhau.
 - Mực nước sau khi gắn nhiễu không âm.
 - Nhiễu áp dụng cho toàn bộ giai đoạn (train, validation, test).
+
+### 5.1. File bản tin nhiễu `readings.parquet` ✅
+
+`data/noisy/<version>/readings.parquet`: 456.600 dòng, là nguồn của Producer. Giống bản tin mục 3 nhưng **chưa có** `schema_version`, `sent_at` (Producer thêm lúc gửi).
+
+| Cột | Kiểu | Null? |
+|---|---|---|
+| `message_id`, `station_id` | string | Không |
+| `event_time` | timestamp (UTC) | Không |
+| `rainfall_mm`, `soil_moisture_percent` | double | Không |
+| `rainfall_forecast_next` | double | Có (ngày cuối mỗi trạm) |
+| `monsoon_season` | int | Không |
+| `water_level_m` | double | Có (`missing`, `dropout`) |
+
+Huấn luyện/đánh giá mô hình trên dữ liệu nhiễu: nối `readings` với `ground_truth` theo (`station_id`, `event_time`); đầu vào `water_level_m`, nhãn `level_true` và `flood_event_occurred`.
 
 ---
 
@@ -234,20 +266,25 @@ Kafka không tự kiểm tra nội dung bản tin, nên schema được thực t
 
 **Quyết định ✅:** chỉ gắn nhiễu và lỗi cho `water_level_m`; `rainfall_mm` giữ nguyên, vì lượng mưa là biến điều khiển của Kalman filter. Cảm biến mưa bị nhiễu đưa vào hướng phát triển.
 
-### 6.1. Tham số sinh lỗi ⏳ (TV1 + TV2 chốt sau khi chạy thử)
+### 6.1. Tham số sinh lỗi: noise v1 ⏳ (đã sinh dữ liệu; chờ TV2 xác nhận sau khi chạy thử Kalman)
 
-Lưu trong file cấu hình `common/noise_config.yaml`, **không viết cứng trong code**. Giá trị khởi điểm:
+Lưu trong file cấu hình `common/noise_config.yaml`, **không viết cứng trong code**. Đổi tham số thì tăng `version` (`v2`…) để dữ liệu ghi ra thư mục mới, không ghi đè phiên bản cũ.
 
-| Loại | Tham số | Giá trị khởi điểm |
-|---|---|---|
-| Nhiễu Gauss | độ lệch chuẩn σ | σ = 5 × (1 − `data_quality_score`), khoảng 0,05–0,6 m tùy trạm |
-| `spike` | tỷ lệ ngày; độ lớn | 1% số ngày; ±(3–8) m |
-| `missing` | tỷ lệ ngày | 3–5% số ngày |
-| `dropout` | tần suất; độ dài | khoảng 1 đợt/trạm/năm; 3–15 ngày |
-| `stuck` | tần suất; độ dài | khoảng 1 đợt/trạm/năm; 5–20 ngày |
-| `drift` | số trạm; độ dài; độ lệch tối đa | khoảng 5/50 trạm; 30–90 ngày/đợt; lệch dần tới 1–2 m |
+| Loại | Tham số | Giá trị v1 | Ghi chú |
+|---|---|---|---|
+| Nhiễu Gauss (mọi ngày) | độ lệch chuẩn σ | σ = 5 × (1 − `data_quality_score`) **của từng ngày**: 0,05–0,6 m, trung bình ~0,33 m | `data_quality_score` thay đổi theo ngày (0,88–0,99). Hệ số 5 là giả định của nhóm (khá bi quan) |
+| `spike` | tỷ lệ ngày; độ lớn | 1% số ngày; ±(3–8) m, dấu ngẫu nhiên | Spike âm không giảm quá 80% mực nước thật |
+| `missing` | tỷ lệ ngày | 3% số ngày | |
+| `dropout` | tần suất; độ dài | 1 đợt/trạm/năm; 3–15 ngày | |
+| `stuck` | tần suất; độ dài | 1 đợt/trạm/năm; 5–15 ngày | Lặp lại giá trị đo của ngày ngay trước đợt |
+| `drift` | số trạm; tần suất; độ dài; độ lệch | 10/50 trạm; 1 đợt/năm; 30–60 ngày; lệch tuyến tính tới ±(1–2) m rồi trở về 0 | 10 trạm để tập test có ~30 đợt |
+| Đặt lỗi | | Lỗi dài đặt trước, mỗi năm 1 đợt, nằm trọn trong năm; lỗi một ngày đặt vào ngày trống; các đợt cách nhau ≥ 1 ngày; seed riêng mỗi trạm `[42, chỉ số trạm]` | |
 
-Mục tiêu tổng cộng khoảng **8–12% bản tin bất thường**, và mỗi loại lỗi có **ít nhất vài chục đợt** trong tập test 2022–2024 để Precision/Recall có ý nghĩa thống kê.
+Mục tiêu: khoảng **8–12% bản tin bất thường**, và mỗi loại lỗi có **ít nhất vài chục đợt** trong tập test 2022–2024 để Precision/Recall có ý nghĩa thống kê.
+
+**Kết quả v1:** 11,66% ngày bất thường (missing 3,00%, stuck 2,74%, drift 2,50%, dropout 2,43%, spike 1,00%). Số đợt trong tập test: drift 30, dropout 150, stuck 150, spike 539, missing 1.651. Sai số ngày `none`: trung bình 0,000 m, độ lệch chuẩn 0,363 m.
+
+**Giới hạn:** lỗi rải đều theo thời gian, không gắn với mùa mưa hay đợt lũ (thực tế cảm biến hay hỏng hơn khi bão lũ); ở đỉnh lũ (100–200 m) spike 3–8 m gần như không nhìn thấy.
 
 ---
 
@@ -338,14 +375,16 @@ Ghi chú về cột:
 |---|---|---|
 | `data/raw/` | `station_daily_data_full.csv` gốc | CSV, phân cách `;` |
 | `data/raw/stations_clean.csv` | 50 trạm đã sửa tọa độ, quốc gia (TV2 cung cấp) | CSV |
-| `data/noisy/` | Dữ liệu nhiễu + ground truth | Parquet |
+| `data/noisy/<version>/` | `readings.parquet` (bản tin nhiễu, mục 5.1), `ground_truth.parquet` (mục 5) | Parquet |
 | `data/lake/bronze/` | Bản tin thô từ Kafka | Parquet, partition theo `basin` |
 | `data/lake/silver/` | Dữ liệu đã lọc Kalman + cờ lỗi | Parquet, partition theo `basin` |
 | `data/lake/gold/` | Dự báo, cảnh báo | Parquet, partition theo `basin` |
 | `data/lake/_checkpoints/<tên-job>/` | Checkpoint của từng job Spark Streaming (offset đã xử lý) | Do Spark quản lý |
 | `infra/postgres/init/` | Script SQL khởi tạo database | SQL |
 | `infra/spark/` | `Dockerfile` và `spark-defaults.conf` của image Spark | Dockerfile, properties |
-| `common/schemas/` | Schema máy đọc được của các topic | JSON Schema |
+| `common/schemas/` | Schema máy đọc được của các topic (`sensor_raw.v1.json`) | JSON Schema |
+| `common/noise_config.yaml`, `common/noise.py` | Tham số và module sinh nhiễu (chạy trong container Spark) | YAML, Python |
+| `producer/producer.py` | Producer phát lại dữ liệu nhiễu vào Kafka (chạy trên máy) | Python |
 | `ml/artifacts/` | Mô hình đã huấn luyện và `thresholds.yaml` (đưa lên Git, `.gitattributes` đánh dấu `binary`) | Spark PipelineModel, YAML |
 | `ml/reports/` | Kết quả đánh giá, biểu đồ | CSV, PNG |
 
@@ -359,10 +398,8 @@ File trong `ml/artifacts/` phải giữ nguyên từng byte: Spark kiểm tra ch
 
 | # | Nội dung | Người quyết định | Hạn |
 |---|---|---|---|
-| 2 | Tham số sinh lỗi (mục 6.1) | TV1 + TV2 | Sau lần chạy thử module nhiễu |
+| 2 | Tham số sinh lỗi (mục 6.1): v1 đã sinh, chờ TV2 phản hồi sau khi chạy thử Kalman; nếu cần thì sinh v2 | TV1 + TV2 | Sau lần chạy thử Kalman |
 | 4 | Định dạng file `stations_clean.csv`; sau đó TV1 viết `infra/postgres/init/03_seed_stations.sql` để nạp tự động (`02_` đã dùng cho `02_grafana_reader.sh`) | TV2 → TV1 | Mốc 1 |
-| 5 | File `common/schemas/sensor_raw.v1.json` (mục 3.1) | TV1 | Bước Producer |
-| 7 | Thống nhất tên cột tên trạm của bảng `stations` (`station_name` ở mục 8.1) với `01_schema.sql` và câu SQL dashboard | TV1 | Trước khi viết seed trạm |
 ---
 
 ## 11. Lịch sử thay đổi
@@ -373,3 +410,4 @@ File trong `ml/artifacts/` phải giữ nguyên từng byte: Spark kiểm tra ch
 | v0.2 | 17/11/2026 | TV1 | Thêm mục 2 (môi trường, điểm kết nối, biến `.env`); thêm mục 3.1 (kiểm tra schema); thêm topic `sandbox`, ghi chú thứ tự partition và `kafka-init`; mở rộng mục 8 (PostgreSQL): thêm cột `sent_at`, `stage`, `id`, khóa chính, khóa ngoại, ràng buộc CHECK, chỉ mục, quy tắc ghi idempotent; đánh số lại các mục |
 | v0.3 | 24/11/2026 | TV1 | Thêm Spark vào mục 2.1, 2.2; thêm mục 2.4 (quy tắc chạy job Spark, đường dẫn trong container, cấu hình mặc định, checkpoint); quy ước tên cột không trùng từ khóa SQL, tiền tố `kafka_` (mục 1); thêm đường dẫn checkpoint và `infra/spark/` (mục 9); cập nhật mục 10 |
 | v0.4 | 06/12/2026 | TV1 | Chốt Grafana (mục 2.1–2.3); thêm mount `./ml`, cách chạy module `ml/` trên cụm, ngoại lệ huấn luyện offline, quy tắc tạo SparkSession (mục 2.4); chốt `monsoon_season` (mục 3) và topic `flood-alerts`: chỉ kịch bản B (mục 4.1); thêm `flood_event_occurred` vào ground truth và quy tắc dữ liệu nhiễu 1 dòng/ngày, lỗi mất số liệu là null (mục 5); thêm mục 7.1 (module học máy, lịch sử 7 ngày ở tầng Gold, kiểm thử chấp nhận); cập nhật bên ghi bảng `predictions`, `flood_alerts` (mục 8.1); thêm `ml/artifacts`, `ml/reports` (mục 9); cập nhật mục 10 |
+| v0.5 | 06/12/2026 | TV1 | Thêm thư viện venv (mục 2.1); làm rõ `rainfall_forecast_next` là đầu vào giả lập dự báo thời tiết (mục 3); Producer kiểm tra JSON Schema `sensor_raw.v1.json` (mục 3.1); thêm mục 3.2 (Producer); đường dẫn `data/noisy/<version>/`, cột `noise_version`, thêm mục 5.1 (`readings.parquet`); chốt tham số noise v1 và kết quả (mục 6.1); thêm file của module nhiễu và Producer (mục 9); đóng việc 5 (schema) và 7 (`station_name` đã xác nhận đúng với `01_schema.sql`) ở mục 10 |
