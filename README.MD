@@ -100,7 +100,7 @@ bigdata-floodPrediction/
 ├── docker-compose.yml        # toàn bộ hạ tầng
 ├── .env                      # mật khẩu, cổng — KHÔNG đưa lên Git
 ├── .env.example              # mẫu của .env
-├── .gitattributes            # giữ file .sh ở dạng xuống dòng LF
+├── .gitattributes            # .sh luôn LF; ml/artifacts giữ nguyên byte (binary)
 ├── CONTRACT.md               # hợp đồng giao diện giữa các thành phần
 ├── README.md
 ├── requirements.txt          # thư viện Python của dự án (venv trên máy)
@@ -122,7 +122,13 @@ bigdata-floodPrediction/
 ├── producer/                 # Producer và script thử Kafka          (TV1)
 ├── streaming/                # job Spark (batch + Structured Streaming) (TV1, nhúng Kalman của TV2)
 ├── notebooks/                # EDA, Kalman                           (TV2)
-└── ml/                       # đặc trưng, huấn luyện, đánh giá mô hình (TV3)
+└── ml/                       # đặc trưng, huấn luyện, đánh giá, dự báo (TV3)
+    ├── config.py, features.py, metrics.py   # cấu hình, đặc trưng, chỉ số
+    ├── run_stage1_baselines.py, train_models.py, plot_reports.py
+    ├── inference.py              # FloodPredictor, nhúng vào tầng Gold
+    ├── test_inference_docker.py  # kiểm thử chấp nhận mô hình trên cụm
+    ├── artifacts/                # mô hình đã huấn luyện + thresholds.yaml (có trên Git)
+    └── reports/                  # kết quả đánh giá, biểu đồ
 ```
 
 ---
@@ -144,7 +150,7 @@ bigdata-floodPrediction/
 | Giới hạn tài nguyên | `deploy.resources.limits.memory` giới hạn RAM từng container, để một dịch vụ không chiếm hết bộ nhớ của các dịch vụ khác |
 | Dockerfile, image, container | **Dockerfile** là công thức tạo image (image nền + thư viện cần cài); **image** là thành phẩm đóng gói, bất biến (`docker compose build`); **container** là image đang chạy (`docker compose up`). `docker-compose.yml` chỉ quyết định *chạy những container nào, nối với nhau ra sao*; muốn thay đổi *bên trong* container (cài thêm thư viện) phải dùng Dockerfile. Một image chạy được thành nhiều container (`spark-master`, `spark-worker`) |
 | Quyền của named volume | Khi một named volume **rỗng** được gắn vào thư mục đã có trong image, Docker sao chép cả nội dung lẫn quyền truy cập của thư mục đó. Vì vậy thư mục `/tmp/.ivy2` được tạo sẵn (quyền ghi cho user `spark`) trong Dockerfile |
-| Ký tự xuống dòng | Windows dùng CRLF, Linux dùng LF. Script `.sh` có CRLF sẽ lỗi trong container (`$'\r': command not found`). `.gitattributes` (`*.sh text eol=lf`) giữ file `.sh` luôn ở dạng LF trên mọi máy |
+| Ký tự xuống dòng | Windows dùng CRLF, Linux dùng LF. Script `.sh` có CRLF sẽ lỗi trong container (`$'\r': command not found`). `.gitattributes` (`*.sh text eol=lf`) giữ file `.sh` luôn ở dạng LF trên mọi máy. Mô hình Spark trong `ml/artifacts/` có file kiểm tra `.crc`: Git đổi LF→CRLF là Spark báo `ChecksumException`, nên `.gitattributes` đánh dấu `ml/artifacts/** binary` (giữ nguyên từng byte) |
 
 ### 5.2. Kafka
 
@@ -204,6 +210,9 @@ bigdata-floodPrediction/
 | Structured Streaming | `readStream` đọc liên tục; dữ liệu mới được gom thành **micro-batch** theo `trigger` (ví dụ 5 giây). `foreachBatch` giao mỗi micro-batch cho một hàm như DataFrame thường, nên dùng được mọi lệnh ghi batch |
 | Checkpoint | Thư mục lưu offset đã xử lý của job streaming. Khởi động lại thì đọc tiếp, không lặp; `startingOffsets` chỉ có tác dụng ở lần chạy đầu tiên (khi chưa có checkpoint). Spark không lưu offset vào consumer group của Kafka |
 | Exactly-once | Checkpoint **cộng với** ghi idempotent (khóa chính + `ON CONFLICT DO NOTHING`) mới bảo đảm mỗi bản tin được ghi đúng một lần, kể cả khi xử lý lại |
+| Một ứng dụng, một SparkSession | Mỗi lần `spark-submit` là một ứng dụng riêng với **một** SparkSession. Gọi `getOrCreate()` lần hai trả về session đã có: cấu hình tĩnh (`master`, `spark.driver.memory`) bị bỏ qua, nhưng cấu hình `spark.sql.*` vẫn ghi đè. Vì vậy module thư viện không tự tạo session, và code chạy trên cụm không đặt cấu hình riêng |
+| `spark.driver.memory` | Chỉ có tác dụng khi đặt **trước** lúc JVM khởi động: qua `spark-submit --driver-memory` hoặc khi chạy `python` trực tiếp. Đặt trong code của job chạy bằng `spark-submit` thì vô tác dụng (driver giữ mặc định 1 GB) |
+| Huấn luyện offline, dự báo online | Mô hình được huấn luyện một lần trên dữ liệu lịch sử (batch, có thể chạy local trên máy đủ RAM), lưu thành `PipelineModel`; job streaming chỉ **nạp** mô hình và gọi `transform()` trên cụm. Muốn học thêm dữ liệu mới thì huấn luyện lại định kỳ từ tầng Silver rồi khởi động lại job để nạp mô hình mới |
 | Báo cáo tiến độ streaming | Mỗi micro-batch có `numInputRows`, `inputRowsPerSecond`, `processedRowsPerSecond`, `durationMs` (`addBatch`, `commitOffsets`…): nguồn số liệu thông lượng và độ trễ. Xử lý nhanh hơn tốc độ dữ liệu đến thì hệ thống theo kịp |
 
 ### 5.6. Grafana
@@ -298,8 +307,8 @@ Toàn bộ hạ tầng chạy trong Docker, mô tả trong `docker-compose.yml`:
 | `kafka-init` | `apache/kafka:3.9.0` | Init container: chờ Kafka healthy, tạo 3 topic rồi tự thoát | — |
 | `kafka-ui` | `provectuslabs/kafka-ui:v0.7.2` | Giao diện web quản trị Kafka; RAM giới hạn 512 MB | — |
 | `postgres` | `postgres:16` | Database kết quả, múi giờ UTC; ở lần khởi tạo đầu tự chạy `01_schema.sql` (5 bảng) và `02_grafana_reader.sh` (user chỉ đọc); RAM giới hạn 512 MB | Named volume `pg_data`: dữ liệu giữ lại khi tắt hệ thống |
-| `spark-master` | `floodprediction/spark:3.5.3` (build từ `infra/spark/Dockerfile`) | Master của cụm Spark standalone; đồng thời là nơi chạy **driver** khi `spark-submit`; nhận biến `POSTGRES_*`; RAM giới hạn 1,5 GB | Bind mount `streaming/`, `common/`, `data/`; named volume `spark_ivy` (lưu đệm connector) |
-| `spark-worker` | `floodprediction/spark:3.5.3` | Worker đăng ký với `spark://spark-master:7077`, cung cấp **2 nhân, 2 GB** cho executor; RAM container giới hạn 2,5 GB | Bind mount `streaming/`, `common/`, `data/` (cùng đường dẫn với master) |
+| `spark-master` | `floodprediction/spark:3.5.3` (build từ `infra/spark/Dockerfile`) | Master của cụm Spark standalone; đồng thời là nơi chạy **driver** khi `spark-submit`; nhận biến `POSTGRES_*`; RAM giới hạn 1,5 GB | Bind mount `streaming/`, `common/`, `data/`, `ml/`; named volume `spark_ivy` (lưu đệm connector) |
+| `spark-worker` | `floodprediction/spark:3.5.3` | Worker đăng ký với `spark://spark-master:7077`, cung cấp **2 nhân, 2 GB** cho executor; RAM container giới hạn 2,5 GB | Bind mount `streaming/`, `common/`, `data/`, `ml/` (cùng đường dẫn với master) |
 | `grafana` | `grafana/grafana:11.3.0` | Dashboard; chờ PostgreSQL healthy; nạp datasource `FloodDB` và dashboard từ `infra/grafana/provisioning/`; RAM giới hạn 256 MB | Named volume `grafana_data` (database nội bộ của Grafana); bind mount thư mục provisioning (chỉ đọc) |
 
 **Topic Kafka do `kafka-init` tạo**
@@ -480,10 +489,21 @@ ORDER BY event_time;
 - `FloodDB` dùng user **chỉ đọc**: panel chỉ dùng `SELECT`.
 - Dùng **biến dashboard** (Dashboard settings → Variables, kiểu *Query*: `SELECT station_id FROM stations ORDER BY 1`) để chọn trạm thay vì viết cứng mã trạm trong SQL.
 
-### 7.3. Cho người làm mô hình (TV3)
+### 7.3. Cho người làm mô hình (TV3) và kiểm thử module `ml/`
 
-- Huấn luyện mô hình bằng PySpark **chế độ local** trên máy (venv 3.11) hoặc pandas/scikit-learn; không gửi job huấn luyện vào cụm khi job streaming đang chạy.
-- Dự báo và cảnh báo trong pipeline được ghi vào `predictions`, `flood_alerts` và topic `flood-alerts` theo [CONTRACT.md](CONTRACT.md) mục 4.1, 8; ghi bằng `ON CONFLICT`.
+**Nguyên tắc:** huấn luyện **offline** trên máy cá nhân, dự báo **online** trên cụm ([CONTRACT.md](CONTRACT.md) mục 2.4, 7.1).
+
+| Việc | Chạy ở đâu | Lệnh |
+|---|---|---|
+| Huấn luyện, chọn ngưỡng | Máy cá nhân Linux/WSL, `pyspark==3.5.3`, Java 17, RAM ≥ 4 GB | `python -m ml.train_models --source raw --forecast-noise 0.0 --save-models` (chạy từ thư mục gốc dự án) |
+| Baseline (nhẹ) | Cụm Docker | `docker exec -w /opt/app -e PYTHONPATH=/opt/app spark-master /opt/spark/bin/spark-submit ml/run_stage1_baselines.py` |
+| Kiểm thử chấp nhận mô hình | Cụm Docker | `docker exec spark-master /opt/spark/bin/spark-submit /opt/app/ml/test_inference_docker.py --send-sandbox` |
+
+- **Không** chạy `train_models.py` trên cụm: Random Forest (`maxBins=256`) cần nhiều RAM hơn container cho phép, job sẽ dừng vì `OutOfMemoryError`.
+- **Không** chạy script `ml/` bằng Python của venv trên Windows: venv chỉ có thư viện cho Producer.
+- Hàm tạo SparkSession của `ml/` tự nhận biết: chạy bằng `python` trực tiếp thì dùng chế độ local (4 GB); chạy bằng `spark-submit` thì dùng cấu hình của cụm.
+- Mỗi lần cập nhật `ml/artifacts/`: commit cả thư mục, TV1 chạy kiểm thử chấp nhận trên cụm rồi mới merge vào `main`.
+- Dự báo và cảnh báo trong pipeline được ghi vào `predictions`, `flood_alerts` và topic `flood-alerts` theo [CONTRACT.md](CONTRACT.md) mục 4.1, 8; ghi bằng `ON CONFLICT`. Topic `flood-alerts` chỉ nhận kịch bản B.
 
 ---
 
@@ -647,6 +667,7 @@ docker compose logs grafana | Select-String -Pattern "provisioning|datasource|er
 | `docker exec ... psql` không hỏi mật khẩu dù đã đặt | Kết nối từ bên trong container được tin cậy (`trust`) | Hành vi đúng. Kiểm tra mật khẩu bằng kết nối qua mạng (`psql -h postgres`) |
 | `psql: warning: extra command-line argument ... ignored`, `unterminated quoted identifier` | PowerShell cắt chuỗi tại dấu `\"` | Gõ truy vấn trong `psql` tương tác (mục 9); đặt tên cột không trùng từ khóa SQL |
 | `permission denied for table ...` khi dùng `grafana_reader` | User chỉ có quyền đọc | Hành vi đúng. Ghi dữ liệu bằng user chủ |
+| `role "-d" does not exist` khi chạy `psql -U $env:POSTGRES_USER ...` | PowerShell không đọc `.env`, biến rỗng nên `-U` nhận nhầm chữ `-d` | Dùng biến bên trong container: `docker exec -it postgres sh -c 'psql -U $POSTGRES_USER -d $POSTGRES_DB'` |
 
 ### Spark
 
@@ -657,6 +678,10 @@ docker compose logs grafana | Select-String -Pattern "provisioning|datasource|er
 | Job đọc Kafka chạy xong nhưng không có dữ liệu | Sau `docker compose down`, Kafka đã mất hết bản tin | Gửi lại dữ liệu rồi chạy lại |
 | Lỗi tải connector, báo không ghi được vào `/tmp/.ivy2` | Volume `spark_ivy` được tạo trước khi Dockerfile tạo sẵn thư mục, nên thuộc quyền root | `docker compose down`, `docker volume rm floodprediction-bigdata_spark_ivy`, rồi `build` và `up -d` |
 | Job streaming không đọc lại dữ liệu cũ dù đặt `startingOffsets = earliest` | Đã có checkpoint, job tiếp tục từ offset đã lưu | Hành vi đúng. Muốn đọc lại thì xóa thư mục checkpoint của job |
+| `ChecksumException: Checksum error: .../ml/artifacts/models/...` khi nạp mô hình | Git trên Windows đổi LF→CRLF trong file metadata của mô hình | Thêm `ml/artifacts/** binary` vào `.gitattributes`, rồi `Remove-Item -Recurse -Force ml\artifacts` và `git checkout -- ml/artifacts`. Kiểm tra: `git ls-files --eol <file>` không còn `w/crlf` |
+| `OutOfMemoryError: Java heap space` (`executor driver` trên `spark-master`) khi chạy `ml/train_models.py` | Job chạy local trong container 1,5 GB; huấn luyện cần ≥ 4 GB | Huấn luyện trên máy cá nhân (mục 7.3) |
+| `ModuleNotFoundError: No module named 'ml'` khi chạy script `ml/` trong container | Python không thấy package `ml` | Thêm `-w /opt/app -e PYTHONPATH=/opt/app` vào `docker exec` (mục 7.3) |
+| `ModuleNotFoundError: No module named 'pandas'` khi chạy script `ml/` trên Windows | Chạy bằng venv của Producer | Chạy trong container (mục 7.3) |
 
 ### Grafana
 
@@ -725,5 +750,7 @@ Sao lưu trước khi chạy `docker compose down -v` hoặc trước các thay 
 - **Mỗi job streaming một thư mục checkpoint riêng**; không xóa checkpoint của job thật nếu không chủ động muốn xử lý lại.
 - **Tên cột không trùng từ khóa SQL**; cột lấy từ metadata Kafka dùng tiền tố `kafka_`.
 - **Trước khi chạy job mới**, xem http://localhost:8080 để chắc không còn ứng dụng cũ bị treo.
+- **Module thư viện không tự tạo SparkSession**; code chạy trên cụm không đặt `master`, `spark.driver.memory`, `spark.sql.*` (nguồn cấu hình duy nhất là `spark-defaults.conf`).
+- **`ml/artifacts/` chỉ thay đổi kèm kiểm thử chấp nhận** trên cụm (mục 7.3).
 - **Script `.sh` luôn ở dạng LF**; script khởi tạo viết idempotent (chạy lại nhiều lần vẫn an toàn).
 - **Dashboard Grafana luôn được xuất JSON** vào `infra/grafana/provisioning/dashboards/json/` và commit; panel chỉ dùng `SELECT`.

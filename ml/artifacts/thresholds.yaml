@@ -1,0 +1,46 @@
+generated_at_utc: '2026-12-05T05:31:56.526857+00:00'
+source: raw
+forecast_noise_pct: 0.0
+min_recall_target: 0.9
+scenarios:
+  A:
+    features:
+    - rainfall_mm
+    - rain_lag_1
+    - rain_lag_2
+    - rain_sum_3d
+    - rain_sum_7d
+    - level_t
+    - level_lag_1
+    - soil_moisture_percent
+    - month
+    - monsoon_season
+    regression_model: GBTRegressor
+    regression_model_path: ml/artifacts/models/reg_scenario_A
+    classification_model: RandomForestClassifier
+    classification_model_path: ml/artifacts/models/clf_scenario_A
+    alert_threshold: 0.752209
+    val_recall: 0.9023
+    val_precision: 0.0809
+    val_pr_auc: 0.0772
+  B:
+    features:
+    - rainfall_mm
+    - rain_lag_1
+    - rain_lag_2
+    - rain_sum_3d
+    - rain_sum_7d
+    - level_t
+    - level_lag_1
+    - soil_moisture_percent
+    - month
+    - monsoon_season
+    - rainfall_forecast_next
+    regression_model: LinearRegression
+    regression_model_path: ml/artifacts/models/reg_scenario_B
+    classification_model: RandomForestClassifier
+    classification_model_path: ml/artifacts/models/clf_scenario_B
+    alert_threshold: 0.958891
+    val_recall: 0.9007
+    val_precision: 1.0
+    val_pr_auc: 0.972

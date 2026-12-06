@@ -1,7 +1,7 @@
 # Hợp đồng giao diện (Interface Contract)
 
 Dự án: **Dự báo mực nước và nguy cơ ngập lụt từ dữ liệu cảm biến IoT**
-Phiên bản: **v0.3**
+Phiên bản: **v0.4**
 
 Tài liệu này quy định dữ liệu trao đổi giữa các thành phần của hệ thống và giữa các thành viên. Mọi thay đổi phải được cập nhật vào đây và thông báo cho cả nhóm **trước khi** sửa code.
 
@@ -42,7 +42,7 @@ Toàn bộ hạ tầng khởi chạy bằng `docker compose up -d` từ thư m�
 | Python **bên trong** image Spark | 3.10 |
 | Thư viện Python trong image Spark | `numpy==1.26.4`, `pandas==2.2.3`, `pyarrow==17.0.0`, `psycopg2-binary==2.9.9`, `pyyaml==6.0.2` |
 | Connector của Spark (tải qua `spark.jars.packages`) | `org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.3`, `org.postgresql:postgresql:42.7.4` |
-| Grafana | ⏳ Bổ sung khi dựng (bước 5) |
+| Grafana | `grafana/grafana:11.3.0` |
 
 ### 2.2. Địa chỉ kết nối
 
@@ -56,6 +56,7 @@ Chương trình **trong** mạng Docker (Spark, Grafana…) và chương trình 
 | Spark master | `spark://spark-master:7077` | Giao diện cụm: http://localhost:8080 |
 | Spark worker | — | Giao diện worker: http://localhost:8081 |
 | Ứng dụng Spark đang chạy (driver) | — | http://localhost:4040 (chỉ có khi đang có job; có tab Structured Streaming) |
+| Grafana | `grafana:3000` | http://localhost:3000 |
 
 ### 2.3. Biến môi trường (`.env`)
 
@@ -64,8 +65,10 @@ Chương trình **trong** mạng Docker (Spark, Grafana…) và chương trình 
 | `KAFKA_CLUSTER_ID` | Mã định danh cụm Kafka (sinh bằng `kafka-storage.sh random-uuid`) |
 | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` | Tài khoản và tên database |
 | `POSTGRES_HOST_PORT` | Cổng PostgreSQL mở ra máy; đổi nếu cổng mặc định đã bị chiếm |
+| `GRAFANA_ADMIN_USER`, `GRAFANA_ADMIN_PASSWORD` | Tài khoản đăng nhập giao diện Grafana (chỉ có hiệu lực ở lần khởi động đầu của volume `grafana_data`) |
+| `GRAFANA_DB_PASSWORD` | Mật khẩu user chỉ đọc `grafana_reader`; chỉ truyền vào container `postgres` và `grafana` |
 
-Các biến `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` cũng được truyền vào container `spark-master` để job Spark đọc bằng `os.environ[...]`. **Không viết mật khẩu trong code.**
+Các biến `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` cũng được truyền vào container `spark-master` để job Spark đọc bằng `os.environ[...]`; container Spark **không** nhận `GRAFANA_DB_PASSWORD` (quyền tối thiểu). **Không viết mật khẩu trong code.**
 
 ### 2.4. Quy tắc chạy job Spark ✅
 
@@ -80,6 +83,7 @@ Các biến `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` cũng được t
 | `./streaming` | `/opt/app/streaming` |
 | `./common` | `/opt/app/common` |
 | `./data` | `/opt/app/data` |
+| `./ml` | `/opt/app/ml` |
 
 - **Cấu hình mặc định** đặt trong `infra/spark/spark-defaults.conf` (nằm trong image; sửa xong phải `docker compose build`):
 
@@ -92,6 +96,10 @@ Các biến `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` cũng được t
 | `spark.cores.max` | Không đặt: mỗi ứng dụng dùng toàn bộ 2 nhân của worker. **Tại một thời điểm chỉ chạy một ứng dụng trên cụm**; khi cần chạy song song thì ghi đè `--conf spark.cores.max=1` cho từng job |
 
 - Mỗi job gọi `spark.sparkContext.setLogLevel("WARN")` sau khi tạo SparkSession.
+- **Chạy module `ml/` trên cụm:** chạy từ thư mục gốc dự án trong container để Python tìm thấy package `ml`:
+  `docker exec -w /opt/app -e PYTHONPATH=/opt/app spark-master /opt/spark/bin/spark-submit ml/<file>.py`
+- **Ngoại lệ, huấn luyện mô hình (TV3):** chạy **offline** bằng PySpark chế độ local trên máy cá nhân Linux/WSL (`pyspark==3.5.3`, RAM ≥ 4 GB), vì cụm dùng chung không đủ RAM cho Random Forest/GBT. Kết quả duy nhất đưa vào dự án là thư mục `ml/artifacts/` (mục 7.1). Dự báo trong luồng vẫn chạy trên cụm.
+- **SparkSession:** chỉ script chạy độc lập (job streaming, script huấn luyện/đánh giá) mới tạo SparkSession. Module thư viện (`ml/inference.py`, hàm dùng chung) **không** tự tạo session. Cấu hình `master`, `spark.driver.memory`, `spark.sql.*` chỉ được đặt trong code khi chạy local (không qua `spark-submit`); khi chạy trên cụm, nguồn cấu hình duy nhất là `spark-defaults.conf`.
 - **Job streaming:** mỗi job có thư mục checkpoint riêng `data/lake/_checkpoints/<tên-job>/`. Offset đã đọc từ Kafka lưu trong checkpoint, không lưu ở consumer group. Xóa checkpoint làm job đọc lại từ đầu topic và **ghi trùng** nếu đích không ghi idempotent: chỉ xóa khi chủ động muốn xử lý lại.
 
 ---
@@ -110,7 +118,7 @@ Mỗi bản tin là **một lần đo trong một ngày của một trạm**, đ
 | `rainfall_mm` | double | Không | Lượng mưa ngày t. **Không gắn nhiễu** | ✅ |
 | `rainfall_forecast_next` | double | Có | Lượng mưa "dự báo" ngày t+1 (phục vụ kịch bản B). Null ở ngày cuối của chuỗi | ✅ |
 | `soil_moisture_percent` | double | Không | Độ ẩm đất (đặc trưng cho mô hình) | ✅ |
-| `monsoon_season` | int (0/1) | Không | Mùa gió | ⏳ Chờ TV3 |
+| `monsoon_season` | int (0/1) | Không | Mùa gió; trong dữ liệu gốc bằng 1 đúng khi tháng ∈ [6, 10] ở mọi trạm. Gửi kèm bản tin; nếu thiếu, `ml/inference.py` tự suy ra từ tháng | ✅ |
 | `water_level_m` | double | **Có** | Mực nước **đã gắn nhiễu / lỗi**. Null khi mất gói | ✅ |
 
 **Không có trong bản tin**:
@@ -152,7 +160,7 @@ Kafka không tự kiểm tra nội dung bản tin, nên schema được thực t
 | Topic | Key | Số partition | Replication | Giá trị | Ghi bởi | Đọc bởi |
 |---|---|---|---|---|---|---|
 | `sensor-raw` | `station_id` | 5 | 1 | Bản tin mục 3 | Producer (TV1) | Spark Streaming (TV1) |
-| `flood-alerts` | `station_id` | 1 | 1 | Cảnh báo mục 4.1 | Spark Streaming (TV3) | Dashboard (TV2) |
+| `flood-alerts` | `station_id` | 1 | 1 | Cảnh báo mục 4.1 | Spark Streaming tầng Gold (TV1, dùng module `ml/` của TV3) | Dashboard (TV2) |
 | `sandbox` | tùy ý | 5 | 1 | Tùy ý | Bất kỳ ai | Bất kỳ ai |
 
 - **Key = `station_id` là bắt buộc** với `sensor-raw` và `flood-alerts`: Kafka đưa mọi bản tin cùng key vào cùng một partition và giữ nguyên thứ tự **trong partition**. Kalman filter xử lý tuần tự theo thời gian của từng trạm nên cần đúng thứ tự này.
@@ -162,7 +170,7 @@ Kafka không tự kiểm tra nội dung bản tin, nên schema được thực t
 - Replication = 1 vì cụm chỉ có 1 broker (môi trường phát triển); không có dự phòng khi broker hỏng.
 - Topic nội bộ `__consumer_offsets` (50 partition) do Kafka tự tạo để lưu offset của các consumer group; không đọc/ghi trực tiếp.
 
-### 4.1. Bản tin cảnh báo: topic `flood-alerts` ⏳ (TV3 chốt)
+### 4.1. Bản tin cảnh báo: topic `flood-alerts` ✅
 
 | Trường | Kiểu | Ý nghĩa |
 |---|---|---|
@@ -172,6 +180,17 @@ Kafka không tự kiểm tra nội dung bản tin, nên schema được thực t
 | `flood_prob` | double | Xác suất ngập do mô hình dự báo |
 | `threshold` | double | Ngưỡng cảnh báo đang áp dụng |
 | `created_at` | string (ISO 8601, ms) | Thời điểm sinh cảnh báo |
+
+- Định dạng JSON, key = `station_id`, đúng 6 trường trên.
+- **Chỉ phát cảnh báo của kịch bản B** (bài toán chính). Kịch bản A chỉ dùng để đối chứng, lưu trong bảng `predictions`.
+- Phát khi `flood_prob ≥ threshold`; ngưỡng lấy từ `ml/artifacts/thresholds.yaml`.
+- Kafka không chống trùng: khi job xử lý lại một lô sau sự cố, cảnh báo có thể được phát lại. Bên nhận loại trùng theo (`station_id`, `event_time`, `scenario`).
+
+**Ví dụ:**
+
+```json
+{"station_id": "ASIA_0003", "event_time": "2024-07-09T00:00:00Z", "scenario": "B", "flood_prob": 0.996586, "threshold": 0.958891, "created_at": "2026-12-05T17:13:31.890Z"}
+```
 
 ---
 
@@ -187,9 +206,18 @@ Kafka không tự kiểm tra nội dung bản tin, nên schema được thực t
 | `station_id` | string | Mã trạm |
 | `event_time` | string (ISO 8601) | Thời điểm đo |
 | `level_true` | double | Mực nước gốc chưa nhiễu (`river_level_m`) |
+| `flood_event_occurred` | int (0/1) | Nhãn ngập gốc. Dùng làm nhãn khi huấn luyện/đánh giá mô hình trên dữ liệu nhiễu hoặc đã lọc |
 | `level_noisy` | double (null được) | Giá trị đã gửi đi trong bản tin |
 | `fault_type` | string | Một trong các giá trị ở mục 6 |
 | `fault_id` | string (null được) | Mã của một **đợt lỗi** (ví dụ một đợt `stuck` kéo dài 10 ngày), để đánh giá theo sự kiện. Null khi `fault_type = none` |
+
+**Quy tắc cho dữ liệu nhiễu và ground truth ✅** (code đặc trưng của `ml/` đếm cửa sổ theo số dòng, nên phải tuân thủ):
+
+- Mỗi trạm có **đúng 1 dòng cho mỗi ngày** trong toàn bộ 2000–2024 (456.600 dòng), không trùng (`station_id`, `event_time`).
+- Lỗi `missing` và `dropout`: **giữ dòng**, `level_noisy` / `water_level_m` = null. Producer vẫn gửi bản tin cho ngày đó. **Không xóa dòng.**
+- Mỗi dòng mang tối đa một `fault_type`; các đợt lỗi không chồng lên nhau.
+- Mực nước sau khi gắn nhiễu không âm.
+- Nhiễu áp dụng cho toàn bộ giai đoạn (train, validation, test).
 
 ---
 
@@ -239,6 +267,20 @@ Mục tiêu tổng cộng khoảng **8–12% bản tin bất thường**, và m�
 - **Trạng thái giữ giữa các lô (streaming):** ước lượng `x`, phương sai `P`, số lần bất thường liên tiếp, `event_time` cuối cùng đã xử lý.
 - **Tham số theo trạm** (`a`, `b`, `c`, `Q`, `R`, ngưỡng phát hiện): TV2 xuất ra file cấu hình; ước lượng **chỉ trên tập train 2000–2018**.
 
+### 7.1. Module học máy (TV3 viết, TV1 nhúng vào tầng Gold) ✅
+
+| Thành phần | Quy định |
+|---|---|
+| Mô hình | `ml/artifacts/models/{reg,clf}_scenario_{A,B}/`: Spark `PipelineModel` (Imputer → VectorAssembler → mô hình), huấn luyện offline (mục 2.4) |
+| Ngưỡng cảnh báo | `ml/artifacts/thresholds.yaml`, chọn trên tập validation (Recall ≥ 0,90, Precision cao nhất) |
+| Đặc trưng | `compute_gold_features(df, level_col="level_filtered")` trong `ml/inference.py`. Đầu vào: `station_id`, `event_time`, `rainfall_mm`, `soil_moisture_percent`, cột mực nước `level_col`, `rainfall_forecast_next`, `monsoon_season` (tùy chọn). Hàm **không** cần nhãn t+1 |
+| Dự báo | `FloodPredictor(scenarios=("A", "B")).predict(df)` trả về (`predictions_df`, `alerts_df`); `event_time` đầu ra đã cộng 1 ngày (ngày t+1) |
+| Ghi kết quả | `write_predictions_to_pg`, `write_alerts_to_pg` (idempotent), `write_alerts_to_kafka` (topic `flood-alerts`, chỉ kịch bản B) |
+
+**Lịch sử cho đặc trưng trong luồng:** đặc trưng dùng tối đa 6 ngày trước (`rain_lag_2`, `rain_sum_7d`, `level_lag_1`). Mỗi micro-batch, tầng Gold đọc **7 ngày gần nhất** của các trạm trong lô từ bảng `sensor_readings`, gộp với dữ liệu mới, gọi `compute_gold_features`, rồi **chỉ dự báo cho các dòng mới**. Các ngày đầu chuỗi chưa đủ lịch sử thì không dự báo.
+
+**Kiểm thử chấp nhận:** mỗi khi `ml/artifacts/` thay đổi, TV1 chạy `docker exec spark-master /opt/spark/bin/spark-submit /opt/app/ml/test_inference_docker.py --send-sandbox` trên cụm; chạy được mới merge vào `main`.
+
 ---
 
 ## 8. Cơ sở dữ liệu PostgreSQL ✅
@@ -250,14 +292,15 @@ Câu lệnh tạo bảng: `infra/postgres/init/01_schema.sql`, chạy tự độ
 | Bảng | Cột | Khóa chính | Khóa ngoại | Ghi bởi | Đọc bởi |
 |---|---|---|---|---|---|
 | `stations` | `station_id`, `station_name`, `basin`, `country`, `lat`, `lon` | `station_id` | — | TV1 (nạp từ `stations_clean.csv` của TV2) | Dashboard, Spark |
-| `sensor_readings` | `station_id`, `event_time`, `rainfall_mm`, `level_raw`, `level_filtered`, `innovation`, `fault_flag`, `sent_at`, `ingested_at` | (`station_id`, `event_time`) | `station_id` → `stations` | Pipeline streaming (TV1 + hàm TV2) | Dashboard |
-| `predictions` | `station_id`, `event_time`, `scenario`, `level_pred`, `flood_prob`, `created_at` | (`station_id`, `event_time`, `scenario`) | `station_id` → `stations` | TV3 | Dashboard |
-| `flood_alerts` | `station_id`, `event_time`, `scenario`, `flood_prob`, `threshold`, `created_at` | (`station_id`, `event_time`, `scenario`) | `station_id` → `stations` | TV3 | Dashboard |
+| `sensor_readings` | `station_id`, `event_time`, `rainfall_mm`, `level_raw`, `level_filtered`, `innovation`, `fault_flag`, `sent_at`, `ingested_at` | (`station_id`, `event_time`) | `station_id` → `stations` | Pipeline streaming tầng Silver (TV1 + hàm TV2) | Dashboard; tầng Gold (lịch sử 7 ngày) |
+| `predictions` | `station_id`, `event_time`, `scenario`, `level_pred`, `flood_prob`, `created_at` | (`station_id`, `event_time`, `scenario`) | `station_id` → `stations` | Pipeline streaming tầng Gold (TV1, module `ml/` của TV3) | Dashboard |
+| `flood_alerts` | `station_id`, `event_time`, `scenario`, `flood_prob`, `threshold`, `created_at` | (`station_id`, `event_time`, `scenario`) | `station_id` → `stations` | Pipeline streaming tầng Gold (TV1, module `ml/` của TV3) | Dashboard |
 | `pipeline_metrics` | `id`, `batch_id`, `stage`, `records`, `throughput_rps`, `latency_ms`, `measured_at` | `id` (tự tăng) | — | TV1 | Báo cáo |
 
 Ghi chú về cột:
 
 - `event_time` trong `predictions` và `flood_alerts` là **ngày được dự báo** (t+1), không phải ngày chạy mô hình.
+- `predictions` lưu cả kịch bản A và B; `flood_alerts` chỉ chứa kịch bản B (mục 4.1).
 - `level_raw` = giá trị đo đã gắn nhiễu (`water_level_m` của bản tin), cho phép null.
 - `sent_at` (từ bản tin) và `ingested_at` (database tự điền `now()`) dùng để tính độ trễ: `ingested_at − sent_at`.
 - `stage` trong `pipeline_metrics`: `bronze`, `silver` hoặc `gold`, để đo riêng từng tầng.
@@ -303,8 +346,12 @@ Ghi chú về cột:
 | `infra/postgres/init/` | Script SQL khởi tạo database | SQL |
 | `infra/spark/` | `Dockerfile` và `spark-defaults.conf` của image Spark | Dockerfile, properties |
 | `common/schemas/` | Schema máy đọc được của các topic | JSON Schema |
+| `ml/artifacts/` | Mô hình đã huấn luyện và `thresholds.yaml` (đưa lên Git, `.gitattributes` đánh dấu `binary`) | Spark PipelineModel, YAML |
+| `ml/reports/` | Kết quả đánh giá, biểu đồ | CSV, PNG |
 
 Thư mục `data/` không đưa lên Git; mỗi thành viên tự đặt file gốc và tự sinh lại dữ liệu nhiễu nhờ seed cố định.
+
+File trong `ml/artifacts/` phải giữ nguyên từng byte: Spark kiểm tra checksum (file `.crc`) khi nạp mô hình, nên Git không được đổi ký tự xuống dòng. `.gitattributes` có dòng `ml/artifacts/** binary`.
 
 ---
 
@@ -312,12 +359,10 @@ Thư mục `data/` không đưa lên Git; mỗi thành viên tự đặt file g�
 
 | # | Nội dung | Người quyết định | Hạn |
 |---|---|---|---|
-| 1 | `monsoon_season`: gửi kèm bản tin hay Spark tự suy ra từ tháng + lưu vực | TV3 | Mốc 1 |
 | 2 | Tham số sinh lỗi (mục 6.1) | TV1 + TV2 | Sau lần chạy thử module nhiễu |
-| 3 | Schema chi tiết topic `flood-alerts` (mục 4.1) | TV3 | Mốc 3 |
-| 4 | Định dạng file `stations_clean.csv`; sau đó TV1 viết `infra/postgres/init/02_seed_stations.sql` để nạp tự động | TV2 → TV1 | Mốc 1 |
+| 4 | Định dạng file `stations_clean.csv`; sau đó TV1 viết `infra/postgres/init/03_seed_stations.sql` để nạp tự động (`02_` đã dùng cho `02_grafana_reader.sh`) | TV2 → TV1 | Mốc 1 |
 | 5 | File `common/schemas/sensor_raw.v1.json` (mục 3.1) | TV1 | Bước Producer |
-| 6 | Phiên bản và điểm kết nối Grafana (mục 2) | TV1 | Bước 5 |
+| 7 | Thống nhất tên cột tên trạm của bảng `stations` (`station_name` ở mục 8.1) với `01_schema.sql` và câu SQL dashboard | TV1 | Trước khi viết seed trạm |
 ---
 
 ## 11. Lịch sử thay đổi
@@ -327,3 +372,4 @@ Thư mục `data/` không đưa lên Git; mỗi thành viên tự đặt file g�
 | v0.1 | 17/11/2026 | TV1 | Bản đầu tiên |
 | v0.2 | 17/11/2026 | TV1 | Thêm mục 2 (môi trường, điểm kết nối, biến `.env`); thêm mục 3.1 (kiểm tra schema); thêm topic `sandbox`, ghi chú thứ tự partition và `kafka-init`; mở rộng mục 8 (PostgreSQL): thêm cột `sent_at`, `stage`, `id`, khóa chính, khóa ngoại, ràng buộc CHECK, chỉ mục, quy tắc ghi idempotent; đánh số lại các mục |
 | v0.3 | 24/11/2026 | TV1 | Thêm Spark vào mục 2.1, 2.2; thêm mục 2.4 (quy tắc chạy job Spark, đường dẫn trong container, cấu hình mặc định, checkpoint); quy ước tên cột không trùng từ khóa SQL, tiền tố `kafka_` (mục 1); thêm đường dẫn checkpoint và `infra/spark/` (mục 9); cập nhật mục 10 |
+| v0.4 | 06/12/2026 | TV1 | Chốt Grafana (mục 2.1–2.3); thêm mount `./ml`, cách chạy module `ml/` trên cụm, ngoại lệ huấn luyện offline, quy tắc tạo SparkSession (mục 2.4); chốt `monsoon_season` (mục 3) và topic `flood-alerts`: chỉ kịch bản B (mục 4.1); thêm `flood_event_occurred` vào ground truth và quy tắc dữ liệu nhiễu 1 dòng/ngày, lỗi mất số liệu là null (mục 5); thêm mục 7.1 (module học máy, lịch sử 7 ngày ở tầng Gold, kiểm thử chấp nhận); cập nhật bên ghi bảng `predictions`, `flood_alerts` (mục 8.1); thêm `ml/artifacts`, `ml/reports` (mục 9); cập nhật mục 10 |
