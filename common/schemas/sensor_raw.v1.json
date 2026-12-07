@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "sensor_raw.v1.json",
+  "title": "Bản tin cảm biến - topic sensor-raw (CONTRACT mục 3)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "message_id", "schema_version", "station_id", "event_time", "sent_at",
+    "rainfall_mm", "rainfall_forecast_next", "soil_moisture_percent",
+    "monsoon_season", "water_level_m"
+  ],
+  "properties": {
+    "message_id":             { "type": "string", "pattern": "^ASIA_[0-9]{4}_[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+    "schema_version":         { "const": 1 },
+    "station_id":             { "type": "string", "pattern": "^ASIA_[0-9]{4}$" },
+    "event_time":             { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T00:00:00Z$" },
+    "sent_at":                { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$" },
+    "rainfall_mm":            { "type": "number", "minimum": 0 },
+    "rainfall_forecast_next": { "type": ["number", "null"], "minimum": 0 },
+    "soil_moisture_percent":  { "type": "number", "minimum": 0, "maximum": 100 },
+    "monsoon_season":         { "enum": [0, 1] },
+    "water_level_m":          { "type": ["number", "null"], "minimum": 0 }
+  }
+}

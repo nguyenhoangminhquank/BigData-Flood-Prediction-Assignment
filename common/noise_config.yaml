@@ -1,0 +1,33 @@
+version: v1
+seed: 42
+input_csv: /opt/app/data/raw/station_daily_data_full.csv
+output_dir: /opt/app/data/noisy/v1
+
+gaussian:
+  sigma_factor: 5.0          # sigma = factor * (1 - data_quality_score), theo từng ngày
+
+spike:
+  rate: 0.01                 # tỷ lệ ngày
+  magnitude_m: [3.0, 8.0]
+  max_negative_frac: 0.8     # spike âm không vượt 80% mực nước
+
+missing:
+  rate: 0.03
+
+dropout:
+  per_station_per_year: 1
+  length_days: [3, 15]
+
+stuck:
+  per_station_per_year: 1
+  length_days: [5, 15]
+
+drift:
+  n_stations: 10
+  per_station_per_year: 1
+  length_days: [30, 60]
+  max_offset_m: [1.0, 2.0]
+
+placement:
+  min_gap_days: 1            # các đợt cách nhau ít nhất 1 ngày
+  max_tries: 50
