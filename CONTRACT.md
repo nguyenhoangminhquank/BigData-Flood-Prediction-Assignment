@@ -1,7 +1,7 @@
 # Hợp đồng giao diện (Interface Contract)
 
 Dự án: **Dự báo mực nước và nguy cơ ngập lụt từ dữ liệu cảm biến IoT**
-Phiên bản: **v0.5**
+Phiên bản: **v0.6**
 
 Tài liệu này quy định dữ liệu trao đổi giữa các thành phần của hệ thống và giữa các thành viên. Mọi thay đổi phải được cập nhật vào đây và thông báo cho cả nhóm **trước khi** sửa code.
 
@@ -266,7 +266,7 @@ Huấn luyện/đánh giá mô hình trên dữ liệu nhiễu: nối `readings`
 
 **Quyết định ✅:** chỉ gắn nhiễu và lỗi cho `water_level_m`; `rainfall_mm` giữ nguyên, vì lượng mưa là biến điều khiển của Kalman filter. Cảm biến mưa bị nhiễu đưa vào hướng phát triển.
 
-### 6.1. Tham số sinh lỗi: noise v1 ⏳ (đã sinh dữ liệu; chờ TV2 xác nhận sau khi chạy thử Kalman)
+### 6.1. Tham số sinh lỗi: noise v1 ✅ (TV2 đã chạy Kalman trên v1, xác nhận dùng v1)
 
 Lưu trong file cấu hình `common/noise_config.yaml`, **không viết cứng trong code**. Đổi tham số thì tăng `version` (`v2`…) để dữ liệu ghi ra thư mục mới, không ghi đè phiên bản cũ.
 
@@ -300,9 +300,12 @@ Mục tiêu: khoảng **8–12% bản tin bất thường**, và mỗi loại l�
 | `innovation` | double (null được) | Giá trị đo − giá trị bộ lọc dự đoán |
 | `innovation_z` | double (null được) | Innovation chuẩn hóa theo độ lệch chuẩn dự đoán |
 | `fault_flag` | int (0/1) | 1 nếu bộ phát hiện đánh dấu cảm biến bất thường |
+| `fault_reason` | string | *(bổ sung v0.6)* Lý do gắn cờ: `spike`, `stuck`, `drift`, `dropout` (ghép bằng dấu phẩy nếu nhiều); rỗng khi bình thường |
 
-- **Trạng thái giữ giữa các lô (streaming):** ước lượng `x`, phương sai `P`, số lần bất thường liên tiếp, `event_time` cuối cùng đã xử lý.
-- **Tham số theo trạm** (`a`, `b`, `c`, `Q`, `R`, ngưỡng phát hiện): TV2 xuất ra file cấu hình; ước lượng **chỉ trên tập train 2000–2018**.
+- **Cài đặt ✅:** `common/kalman.py` — `make_batch_fn(cfg)` cho `applyInPandas`, `make_stateful_fn(cfg, cols)` cho `applyInPandasWithState`, `output_schema(input_schema)` trả về schema đầu ra (giữ mọi cột đầu vào + 5 cột trên). Hướng dẫn nhúng: `docs/tv2_huong_dan.md`.
+- **Trạng thái giữ giữa các lô (streaming):** `STATE_DDL` = `x`, `P`, `anomaly_run` (số ngày bất thường liên tiếp), `last_event_ms` (event_time cuối đã xử lý, epoch ms) và các biến của bộ phát hiện `last_z`, `flat_run`, `null_run`, `ewma`, `bias_m`. Bản tin có `event_time` ≤ `last_event_ms` bị bỏ qua (phát lại an toàn).
+- **Tham số theo trạm ✅** (`a`, `b_rain`, `b_log`, `c_month[12]`, `s_month[12]`, `q_rain`, `q_log`, `r`) và ngưỡng phát hiện: `common/kalman_params.json`, sinh bởi `streaming/tv2_kalman_fit.py` từ noise v1, ước lượng **chỉ trên tập train 2000–2018**.
+- Hàm dùng tháng của `event_time` (UTC) để lấy hệ số mùa vụ, nên job phải chạy với `spark.sql.session.timeZone = UTC`.
 
 ### 7.1. Module học máy (TV3 viết, TV1 nhúng vào tầng Gold) ✅
 
@@ -374,7 +377,9 @@ Ghi chú về cột:
 | Đường dẫn | Nội dung | Định dạng |
 |---|---|---|
 | `data/raw/` | `station_daily_data_full.csv` gốc | CSV, phân cách `;` |
-| `data/raw/stations_clean.csv` | 50 trạm đã sửa tọa độ, quốc gia (TV2 cung cấp) | CSV |
+| `data/raw/stations_clean.csv` | 50 trạm đã sửa tọa độ, quốc gia (TV2 cung cấp; cột `station_id,station_name,basin,country,lat,lon`, phân cách `,`, UTF-8) | CSV |
+| `data/lake/clean/station_daily/` | *(v0.6)* Dữ liệu gốc đã làm sạch (giá trị thật), từ `tv2_clean_dataset.py` | Parquet, partition theo `basin` |
+| `data/lake/silver_batch/` | *(v0.6)* Kết quả Kalman dạng batch trên noise v1 cho toàn bộ 2000–2024 (TV3 dùng cho thí nghiệm nhiễu vs đã lọc) | Parquet, partition theo `basin` |
 | `data/noisy/<version>/` | `readings.parquet` (bản tin nhiễu, mục 5.1), `ground_truth.parquet` (mục 5) | Parquet |
 | `data/lake/bronze/` | Bản tin thô từ Kafka | Parquet, partition theo `basin` |
 | `data/lake/silver/` | Dữ liệu đã lọc Kalman + cờ lỗi | Parquet, partition theo `basin` |
@@ -398,8 +403,8 @@ File trong `ml/artifacts/` phải giữ nguyên từng byte: Spark kiểm tra ch
 
 | # | Nội dung | Người quyết định | Hạn |
 |---|---|---|---|
-| 2 | Tham số sinh lỗi (mục 6.1): v1 đã sinh, chờ TV2 phản hồi sau khi chạy thử Kalman; nếu cần thì sinh v2 | TV1 + TV2 | Sau lần chạy thử Kalman |
-| 4 | Định dạng file `stations_clean.csv`; sau đó TV1 viết `infra/postgres/init/03_seed_stations.sql` để nạp tự động (`02_` đã dùng cho `02_grafana_reader.sh`) | TV2 → TV1 | Mốc 1 |
+| 2 | ~~Tham số sinh lỗi (mục 6.1)~~ ✅ TV2 xác nhận dùng v1. Còn lại: `noise.py` ghi `event_time` ở nano giây, Spark 3.5 không đọc trực tiếp được; đề nghị ghi `to_parquet(..., coerce_timestamps="us", allow_truncated_timestamps=True)` (tạm thời đọc bằng `common/spark_utils.read_noisy`) | TV1 | Mốc 1 |
+| 4 | ~~Định dạng file `stations_clean.csv`~~ ✅ đã chốt (mục 9). Còn lại: TV1 viết `infra/postgres/init/03_seed_stations.sql` để nạp tự động (`02_` đã dùng cho `02_grafana_reader.sh`) | TV1 | Mốc 1 |
 ---
 
 ## 11. Lịch sử thay đổi
@@ -411,3 +416,4 @@ File trong `ml/artifacts/` phải giữ nguyên từng byte: Spark kiểm tra ch
 | v0.3 | 24/11/2026 | TV1 | Thêm Spark vào mục 2.1, 2.2; thêm mục 2.4 (quy tắc chạy job Spark, đường dẫn trong container, cấu hình mặc định, checkpoint); quy ước tên cột không trùng từ khóa SQL, tiền tố `kafka_` (mục 1); thêm đường dẫn checkpoint và `infra/spark/` (mục 9); cập nhật mục 10 |
 | v0.4 | 06/12/2026 | TV1 | Chốt Grafana (mục 2.1–2.3); thêm mount `./ml`, cách chạy module `ml/` trên cụm, ngoại lệ huấn luyện offline, quy tắc tạo SparkSession (mục 2.4); chốt `monsoon_season` (mục 3) và topic `flood-alerts`: chỉ kịch bản B (mục 4.1); thêm `flood_event_occurred` vào ground truth và quy tắc dữ liệu nhiễu 1 dòng/ngày, lỗi mất số liệu là null (mục 5); thêm mục 7.1 (module học máy, lịch sử 7 ngày ở tầng Gold, kiểm thử chấp nhận); cập nhật bên ghi bảng `predictions`, `flood_alerts` (mục 8.1); thêm `ml/artifacts`, `ml/reports` (mục 9); cập nhật mục 10 |
 | v0.5 | 06/12/2026 | TV1 | Thêm thư viện venv (mục 2.1); làm rõ `rainfall_forecast_next` là đầu vào giả lập dự báo thời tiết (mục 3); Producer kiểm tra JSON Schema `sensor_raw.v1.json` (mục 3.1); thêm mục 3.2 (Producer); đường dẫn `data/noisy/<version>/`, cột `noise_version`, thêm mục 5.1 (`readings.parquet`); chốt tham số noise v1 và kết quả (mục 6.1); thêm file của module nhiễu và Producer (mục 9); đóng việc 5 (schema) và 7 (`station_name` đã xác nhận đúng với `01_schema.sql`) ở mục 10 |
+| v0.6 | 07/12/2026 | TV2 | Mục 6.1: xác nhận noise v1; mục 7: chốt cài đặt hàm Kalman, thêm cột `fault_reason`, liệt kê trạng thái streaming và file tham số `common/kalman_params.json`; mục 9: chốt định dạng `stations_clean.csv`, thêm `data/lake/clean/`, `data/lake/silver_batch/`; mục 10: đóng #2 (còn việc ghi timestamp micro giây), cập nhật #4 |

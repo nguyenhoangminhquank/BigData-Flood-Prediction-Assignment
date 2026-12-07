@@ -1,0 +1,8 @@
+# Thư viện cho notebook của TV2 (chạy trên máy, chỉ đọc Parquet bằng pandas)
+numpy==1.26.4
+pandas==2.2.3
+pyarrow==17.0.0
+pyyaml==6.0.2
+matplotlib>=3.8
+jupyterlab
+pytest
