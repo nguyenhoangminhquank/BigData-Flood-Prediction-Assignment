@@ -76,7 +76,7 @@ CSV station_daily_data_full.csv  (dữ liệu "thật")
       │
       ▼
 [Spark Structured Streaming]
-      ├─ Parse + kiểm tra schema           → Bronze (dữ liệu thô)
+      ├─ Parse + kiểm tra schema           → Bronze (dữ liệu thô) + dead-letter (bản tin lỗi)
       ├─ Kalman filter theo từng trạm      → Silver (dữ liệu đã lọc + cờ cảm biến hỏng)
       └─ Đặc trưng + mô hình dự báo        → Gold (dự báo, xác suất ngập)
                └─ xác suất > ngưỡng ─────→ [Kafka] topic: flood-alerts
@@ -92,7 +92,7 @@ CSV station_daily_data_full.csv  (dữ liệu "thật")
 | Kafka | Tầng tiếp nhận: tách rời nguồn và nơi xử lý, làm bộ đệm, giữ thứ tự theo trạm, cho phép phát lại |
 | Spark Structured Streaming | Xử lý luồng: kiểm tra schema, Kalman filter, tạo đặc trưng, dự báo, phát cảnh báo |
 | PostgreSQL | Lưu kết quả để dashboard truy vấn |
-| Parquet (Bronze / Silver / Gold) | Kho dữ liệu dạng file, chia partition theo lưu vực |
+| Parquet (Bronze / Silver / Gold) | Kho dữ liệu dạng file. Bronze chia partition theo ngày nhận (`ingest_date`); Silver, Gold theo lưu vực (`basin`) |
 | Grafana | Dashboard: bản đồ trạm, mực nước thô/lọc/dự báo, cảnh báo, trạng thái cảm biến. Đọc PostgreSQL bằng user **chỉ đọc** `grafana_reader` |
 
 ---
@@ -111,7 +111,12 @@ bigdata-floodPrediction/
 ├── data/                     # KHÔNG đưa lên Git
 │   ├── raw/                  # CSV gốc, stations_clean.csv
 │   ├── noisy/v1/             # readings.parquet + ground_truth.parquet (sinh bằng common/noise.py)
-│   └── lake/                 # bronze / silver / gold (Parquet), _checkpoints/ của Spark Streaming
+│   └── lake/                 # Parquet + checkpoint của Spark Streaming
+│       ├── bronze/               # bản tin hợp lệ (partition ingest_date)
+│       ├── bronze_deadletter/    # bản tin lỗi + lý do
+│       ├── silver/, gold/        # (bước 8b, 8c)
+│       ├── _sandbox/             # kết quả chạy thử trên topic sandbox (xóa sau khi thử)
+│       └── _checkpoints/         # checkpoint của từng job
 ├── infra/
 │   ├── postgres/init/        # script khởi tạo database (chạy khi volume còn rỗng)
 │   │   ├── 01_schema.sql         # tạo 5 bảng, khóa, ràng buộc, chỉ mục
@@ -131,6 +136,8 @@ bigdata-floodPrediction/
 │   ├── producer.py           # phát lại dữ liệu nhiễu vào Kafka
 │   └── kafka_smoke_test.py   # thử gửi/nhận Kafka
 ├── streaming/                # job Spark (batch + Structured Streaming) (TV1, nhúng Kalman của TV2)
+│   ├── bronze.py             # tầng Bronze: Kafka -> parse, kiểm tra -> Parquet + dead-letter
+│   └── *_test.py             # các job thử (smoke test, Kafka -> PostgreSQL)
 ├── notebooks/                # EDA, Kalman                           (TV2)
 └── ml/                       # đặc trưng, huấn luyện, đánh giá, dự báo (TV3)
     ├── config.py, features.py, metrics.py   # cấu hình, đặc trưng, chỉ số
@@ -206,8 +213,24 @@ bigdata-floodPrediction/
 | Phát lại (replay) | Producer chỉ phát giai đoạn vận hành 25/12/2021 → 31/12/2024 (tập test cộng 7 ngày làm nóng). Train/validation được xử lý theo lô từ Parquet. Nhịp gửi giữ bằng đồng hồ `time.monotonic()`: đo thời gian gửi một ngày, chỉ ngủ phần còn lại |
 | Ground truth | Nhãn lỗi được ghi ra file riêng, **không gửi kèm bản tin**. Bộ lọc làm việc "mù"; ground truth chỉ dùng ở cuối để chấm điểm (RMSE, Precision/Recall), nối với kết quả theo `message_id` |
 | Kalman filter | Vừa **làm sạch** (nhiễu, spike, mất gói) vừa **phát hiện bất thường** qua innovation (stuck, drift, dropout). Dùng lượng mưa làm biến điều khiển, nên chỉ gắn nhiễu cho mực nước |
-| Bronze / Silver / Gold | Kiến trúc medallion: Bronze = dữ liệu thô; Silver = đã làm sạch, đã lọc; Gold = đã tổng hợp, dự báo, sẵn sàng cho dashboard |
-| Parquet và partition | Lưu theo cột, nén, giữ schema. `partitionBy("basin")` tạo thư mục con theo lưu vực; lọc theo lưu vực thì Spark chỉ đọc đúng thư mục đó (**partition pruning**) |
+| Bronze / Silver / Gold | Kiến trúc medallion: Bronze = dữ liệu thô; Silver = đã làm sạch, đã lọc; Gold = đã tổng hợp, dự báo, sẵn sàng cho dashboard. Ý nghĩa nghiệp vụ: xem ngay dưới bảng; chi tiết luồng xử lý và so sánh ba tầng: [CONTRACT.md](CONTRACT.md) mục 3.3, 3.4 |
+| Parquet và partition | Lưu theo cột, nén, giữ schema. `partitionBy("basin")` tạo thư mục con theo lưu vực (`basin=Mekong/`…); lọc theo lưu vực thì Spark chỉ đọc đúng thư mục đó (**partition pruning**) |
+| Chọn cột partition | Chọn theo (1) cách dữ liệu **được đọc** (lọc theo cột nào nhiều nhất), (2) số giá trị khác nhau **vừa phải**, (3) cách dữ liệu **được ghi**. Mỗi lô streaming ghi ít nhất một file vào **mỗi** thư mục nó chạm tới: partition theo `station_id` thì mỗi lô 10 giây tạo tới 50 file chỉ vài dòng (**vấn đề file nhỏ**, đọc chậm, tốn tài nguyên). Bronze dùng `ingest_date`: mỗi lô chỉ ghi vào thư mục ngày hiện tại, và Bronze được đọc lại theo thời gian nhận (xử lý lại, kiểm tra, xóa dữ liệu cũ). Silver, Gold dùng `basin` (10 giá trị) cho truy vấn phân tích theo lưu vực |
+| Dead-letter | Vùng cách ly bản tin lỗi: giữ **nguyên chuỗi gốc** và **lý do lỗi**, để pipeline không dừng vì một bản tin hỏng và vẫn tra được đã nhận gì. Spark vẫn kiểm tra dù Producer đã kiểm tra, vì Kafka nhận mọi byte (phòng thủ nhiều lớp) |
+| Bronze không loại trùng | Bronze ghi lại **mọi** bản tin đã nhận, kể cả bản tin gửi lại hoặc lô xử lý lại sau sự cố. Loại trùng theo (`station_id`, `event_time`) ở Silver; PostgreSQL chặn thêm bằng khóa chính |
+
+**Ý nghĩa nghiệp vụ của từng tầng:**
+
+- **Bronze, sổ nhật ký tiếp nhận:** làm bằng chứng dữ liệu đã đến, giúp tra cứu thiết bị gửi sai, và cho phép tính lại Silver/Gold khi đổi thuật toán mà không cần cảm biến gửi lại.
+- **Silver, số liệu đáng tin:** mực nước đã loại nhiễu, cảm biến hỏng được đánh dấu để giám sát và bảo trì. Đây là đầu vào chuẩn cho dự báo, dashboard và việc đánh giá Kalman.
+- **Gold, thông tin ra quyết định:** dự báo và cảnh báo sớm cho đơn vị phòng chống lũ, dữ liệu cho dashboard, và dữ liệu để đánh giá hoặc huấn luyện lại mô hình.
+
+**Nguyên tắc chung:**
+
+- mỗi tầng chỉ dựa vào tầng ngay trước;
+- mỗi tầng tính lại được từ tầng trước khi logic thay đổi;
+- ghi vào PostgreSQL luôn idempotent;
+- ground truth nằm ngoài luồng xử lý.
 
 ### 5.5. Spark
 
@@ -224,6 +247,9 @@ bigdata-floodPrediction/
 | Cấp phát tài nguyên | Ở chế độ standalone, mỗi ứng dụng mặc định **chiếm hết số nhân còn trống** (2 nhân) và giữ đến khi kết thúc; ứng dụng sau phải chờ. Dự án chạy **một ứng dụng tại một thời điểm**; cần song song thì ghi đè `--conf spark.cores.max=1` |
 | Structured Streaming | `readStream` đọc liên tục; dữ liệu mới được gom thành **micro-batch** theo `trigger` (ví dụ 5 giây). `foreachBatch` giao mỗi micro-batch cho một hàm như DataFrame thường, nên dùng được mọi lệnh ghi batch |
 | Checkpoint | Thư mục lưu offset đã xử lý của job streaming. Khởi động lại thì đọc tiếp, không lặp; `startingOffsets` chỉ có tác dụng ở lần chạy đầu tiên (khi chưa có checkpoint). Spark không lưu offset vào consumer group của Kafka |
+| Checkpoint và Kafka bị làm mới | Checkpoint nằm trong `data/lake/` (bind mount) nên **không mất** khi `docker compose down`, trong khi Kafka mất hết bản tin và đếm offset lại từ 0. Job đọc tiếp từ offset cũ nên **bỏ qua** bản tin mới: phải xóa checkpoint. `failOnDataLoss=false` chỉ giúp job không dừng vì offset không còn |
+| Một checkpoint, một job | Hai job cùng một checkpoint sẽ ghi đè offset của nhau, nên Spark chặn: `Multiple streaming queries are concurrently using ...` |
+| `maxOffsetsPerTrigger` | Giới hạn số bản tin mỗi lô (dự án: 10.000), để lô đầu tiên khi có nhiều bản tin tồn đọng không quá lớn |
 | Exactly-once | Checkpoint **cộng với** ghi idempotent (khóa chính + `ON CONFLICT DO NOTHING`) mới bảo đảm mỗi bản tin được ghi đúng một lần, kể cả khi xử lý lại |
 | Một ứng dụng, một SparkSession | Mỗi lần `spark-submit` là một ứng dụng riêng với **một** SparkSession. Gọi `getOrCreate()` lần hai trả về session đã có: cấu hình tĩnh (`master`, `spark.driver.memory`) bị bỏ qua, nhưng cấu hình `spark.sql.*` vẫn ghi đè. Vì vậy module thư viện không tự tạo session, và code chạy trên cụm không đặt cấu hình riêng |
 | `spark.driver.memory` | Chỉ có tác dụng khi đặt **trước** lúc JVM khởi động: qua `spark-submit --driver-memory` hoặc khi chạy `python` trực tiếp. Đặt trong code của job chạy bằng `spark-submit` thì vô tác dụng (driver giữ mặc định 1 GB) |
@@ -553,6 +579,26 @@ Chạy trên máy, trong venv, từ thư mục gốc dự án. Cần có `data/n
 - Kiểm tra trên Kafka UI (Topics → tên topic → Messages): key là mã trạm, value đủ 10 trường; tìm `"water_level_m":null` để thấy bản tin mất số liệu. Số bản tin theo partition: `kafka-get-offsets.sh` (mục 9).
 - Chưa chạy vào `sensor-raw` khi chưa có job streaming: Kafka không có volume, `docker compose down` là mất hết bản tin.
 
+### 7.5. Job streaming tầng Bronze (TV1)
+
+Chạy trong container, **một terminal riêng** (dừng bằng `Ctrl+C`). Producer chạy song song ở terminal khác (venv).
+
+| Việc | Lệnh |
+|---|---|
+| Chạy thử trên `sandbox` (ghi vào `data/lake/_sandbox/`) | `docker exec -it spark-master /opt/spark/bin/spark-submit /opt/app/streaming/bronze.py --topic sandbox` |
+| Chạy thật trên `sensor-raw` | `docker exec -it spark-master /opt/spark/bin/spark-submit /opt/app/streaming/bronze.py` |
+
+- Mỗi lô in một dòng: `[bronze] batch N: hợp lệ X, dead-letter Y, ...s, độ trễ TB ... ms`. Lô đọc bản tin vừa gửi có độ trễ dưới khoảng 10 giây (chu kỳ trigger).
+- Thử dead-letter: gửi bản tin sai thẳng vào topic, không qua Producer:
+
+  ```powershell
+  docker exec -it kafka /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server kafka:9092 --topic sandbox --property parse.key=true --property key.separator=:
+  ```
+
+  rồi gõ ví dụ `ASIA_0002:day khong phai json`, `Ctrl+C` để thoát.
+- Kiểm tra kết quả và chỉ số: mục 9 (*Spark*). Chạy lại job khi không có bản tin mới thì **không có lô nào** (checkpoint đã ghi nhớ offset).
+- Dọn sau khi thử: `docker exec spark-master rm -rf /opt/app/data/lake/_sandbox /opt/app/data/lake/_checkpoints/bronze_sandbox` và `DELETE FROM pipeline_metrics;` trong `psql`.
+
 ---
 
 ## 8. Dịch vụ và địa chỉ kết nối
@@ -670,7 +716,30 @@ docker compose restart spark-master spark-worker
 docker compose logs -f spark-worker
 ```
 
-Job streaming: xóa thư mục `data/lake/_checkpoints/<tên-job>/` khi muốn đọc lại topic từ đầu (dữ liệu sẽ bị ghi lại nếu đích không idempotent).
+Job streaming: xóa thư mục `data/lake/_checkpoints/<tên-job>/` khi muốn đọc lại topic từ đầu (dữ liệu sẽ bị ghi lại nếu đích không idempotent), và **luôn xóa sau `docker compose down`**.
+
+Tầng Bronze:
+
+```powershell
+# Chạy job Bronze (thử trên sandbox)
+docker exec -it spark-master /opt/spark/bin/spark-submit /opt/app/streaming/bronze.py --topic sandbox
+
+# Đếm bản tin hợp lệ, dead-letter và xem lý do lỗi
+docker exec spark-master python3 -c "import pandas as pd; v=pd.read_parquet('/opt/app/data/lake/_sandbox/bronze'); d=pd.read_parquet('/opt/app/data/lake/_sandbox/bronze_deadletter'); print('hop le:', len(v), '| dead-letter:', len(d), '| message_id trung:', v['message_id'].duplicated().sum()); print(d[['kafka_key','error_reason']].to_string())"
+
+# Xóa checkpoint của job Bronze (sau docker compose down hoặc khi muốn đọc lại từ đầu)
+docker exec spark-master rm -rf /opt/app/data/lake/_checkpoints/bronze_sensor-raw
+```
+
+Chỉ số pipeline (trong `psql`):
+
+```sql
+SELECT batch_id, stage, records, round(throughput_rps::numeric,1) AS rps,
+       round(latency_ms::numeric) AS latency_ms, measured_at
+FROM pipeline_metrics ORDER BY id;
+```
+
+Khi đọc Parquet bằng pandas, cột thời gian hiện `datetime64[ns]` không kèm múi giờ: giá trị vẫn là giờ UTC (Spark không ghi nhãn múi giờ vào file).
 
 ### Dữ liệu nhiễu và Producer
 
@@ -750,6 +819,9 @@ docker compose logs grafana | Select-String -Pattern "provisioning|datasource|er
 | Job đọc Kafka chạy xong nhưng không có dữ liệu | Sau `docker compose down`, Kafka đã mất hết bản tin | Gửi lại dữ liệu rồi chạy lại |
 | Lỗi tải connector, báo không ghi được vào `/tmp/.ivy2` | Volume `spark_ivy` được tạo trước khi Dockerfile tạo sẵn thư mục, nên thuộc quyền root | `docker compose down`, `docker volume rm floodprediction-bigdata_spark_ivy`, rồi `build` và `up -d` |
 | Job streaming không đọc lại dữ liệu cũ dù đặt `startingOffsets = earliest` | Đã có checkpoint, job tiếp tục từ offset đã lưu | Hành vi đúng. Muốn đọc lại thì xóa thư mục checkpoint của job |
+| `StreamingQueryException: ... Multiple streaming queries are concurrently using .../_checkpoints/...` | Một lần chạy trước của cùng job chưa dừng (đóng tab terminal thay vì `Ctrl+C`, hoặc chạy lại khi job cũ còn chạy) | `docker compose restart spark-master spark-worker`, kiểm tra http://localhost:8080 không còn ứng dụng, rồi chạy lại ở **một** terminal |
+| Sau `docker compose down`, job streaming chạy nhưng thiếu bản tin (hoặc không có lô nào) | Checkpoint còn giữ offset cũ, trong khi topic Kafka mới bắt đầu lại từ offset 0 | Xóa checkpoint của job (`data/lake/_checkpoints/<tên-job>`) rồi chạy lại |
+| Số bản tin hợp lệ ở Bronze nhiều hơn dự kiến, có `message_id` trùng | Producer chạy lại cùng khoảng ngày, hoặc lô được xử lý lại | Hành vi đúng: Bronze không loại trùng, Silver mới loại |
 | `ChecksumException: Checksum error: .../ml/artifacts/models/...` khi nạp mô hình | Git trên Windows đổi LF→CRLF trong file metadata của mô hình | Thêm `ml/artifacts/** binary` vào `.gitattributes`, rồi `Remove-Item -Recurse -Force ml\artifacts` và `git checkout -- ml/artifacts`. Kiểm tra: `git ls-files --eol <file>` không còn `w/crlf` |
 | `OutOfMemoryError: Java heap space` (`executor driver` trên `spark-master`) khi chạy `ml/train_models.py` | Job chạy local trong container 1,5 GB; huấn luyện cần ≥ 4 GB | Huấn luyện trên máy cá nhân (mục 7.3) |
 | `ModuleNotFoundError: No module named 'ml'` khi chạy script `ml/` trong container | Python không thấy package `ml` | Thêm `-w /opt/app -e PYTHONPATH=/opt/app` vào `docker exec` (mục 7.3) |
@@ -822,6 +894,7 @@ Sao lưu trước khi chạy `docker compose down -v` hoặc trước các thay 
 - **Mỗi job streaming một thư mục checkpoint riêng**; không xóa checkpoint của job thật nếu không chủ động muốn xử lý lại.
 - **Tên cột không trùng từ khóa SQL**; cột lấy từ metadata Kafka dùng tiền tố `kafka_`.
 - **Trước khi chạy job mới**, xem http://localhost:8080 để chắc không còn ứng dụng cũ bị treo.
+- **Dừng job streaming bằng `Ctrl+C`** trong terminal đang chạy, không đóng tab khi job còn chạy. **Sau `docker compose down`, xóa checkpoint** của các job đọc Kafka.
 - **Module thư viện không tự tạo SparkSession**; code chạy trên cụm không đặt `master`, `spark.driver.memory`, `spark.sql.*` (nguồn cấu hình duy nhất là `spark-defaults.conf`).
 - **`ml/artifacts/` chỉ thay đổi kèm kiểm thử chấp nhận** trên cụm (mục 7.3).
 - **Tham số nhiễu chỉ sửa trong `common/noise_config.yaml`**; đổi tham số thì tăng `version` để dữ liệu ghi ra thư mục mới, và ghi rõ phiên bản nhiễu khi báo cáo kết quả.

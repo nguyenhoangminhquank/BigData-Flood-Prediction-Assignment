@@ -1,7 +1,7 @@
 # Hợp đồng giao diện (Interface Contract)
 
 Dự án: **Dự báo mực nước và nguy cơ ngập lụt từ dữ liệu cảm biến IoT**
-Phiên bản: **v0.5**
+Phiên bản: **v0.7**
 
 Tài liệu này quy định dữ liệu trao đổi giữa các thành phần của hệ thống và giữa các thành viên. Mọi thay đổi phải được cập nhật vào đây và thông báo cho cả nhóm **trước khi** sửa code.
 
@@ -102,6 +102,8 @@ Các biến `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` cũng được t
 - **Ngoại lệ, huấn luyện mô hình (TV3):** chạy **offline** bằng PySpark chế độ local trên máy cá nhân Linux/WSL (`pyspark==3.5.3`, RAM ≥ 4 GB), vì cụm dùng chung không đủ RAM cho Random Forest/GBT. Kết quả duy nhất đưa vào dự án là thư mục `ml/artifacts/` (mục 7.1). Dự báo trong luồng vẫn chạy trên cụm.
 - **SparkSession:** chỉ script chạy độc lập (job streaming, script huấn luyện/đánh giá) mới tạo SparkSession. Module thư viện (`ml/inference.py`, hàm dùng chung) **không** tự tạo session. Cấu hình `master`, `spark.driver.memory`, `spark.sql.*` chỉ được đặt trong code khi chạy local (không qua `spark-submit`); khi chạy trên cụm, nguồn cấu hình duy nhất là `spark-defaults.conf`.
 - **Job streaming:** mỗi job có thư mục checkpoint riêng `data/lake/_checkpoints/<tên-job>/`. Offset đã đọc từ Kafka lưu trong checkpoint, không lưu ở consumer group. Xóa checkpoint làm job đọc lại từ đầu topic và **ghi trùng** nếu đích không ghi idempotent: chỉ xóa khi chủ động muốn xử lý lại.
+- **Một checkpoint chỉ cho một job đang chạy:** hai job cùng checkpoint thì Spark báo `Multiple streaming queries are concurrently using ...` và dừng. Dừng job streaming bằng `Ctrl+C`, kiểm tra http://localhost:8080 không còn ứng dụng trước khi chạy lại.
+- **Sau `docker compose down`** (Kafka mất toàn bộ bản tin, topic tạo lại từ offset 0): **phải xóa checkpoint** của các job đọc Kafka. Nếu không, job tiếp tục từ offset cũ và **bỏ qua** bản tin mới; tùy chọn `failOnDataLoss=false` chỉ giúp job không dừng, không giúp đọc lại từ đầu.
 
 ---
 
@@ -145,14 +147,14 @@ Mỗi bản tin là **một lần đo trong một ngày của một trạm**, đ
 }
 ```
 
-### 3.1. Kiểm tra schema (Producer ✅, Spark ⏳ bước 8)
+### 3.1. Kiểm tra schema ✅ (Producer và Spark)
 
 Kafka không tự kiểm tra nội dung bản tin, nên schema được thực thi ở hai đầu:
 
 - **Schema máy đọc được:** `common/schemas/sensor_raw.v1.json` (chuẩn JSON Schema), là nguồn sự thật duy nhất cho mục 3.
 - **Producer** ✅ kiểm tra từng bản tin với schema (JSON Schema draft 2020-12, `jsonschema`) trước khi gửi; bản tin sai **không được gửi**, Producer in `[SAI SCHEMA]` và đếm số bản tin sai.
 - Schema quy định: đủ 10 trường (trường null được vẫn phải có mặt, mang giá trị `null`); không có trường lạ; chỉ `water_level_m` và `rainfall_forecast_next` được null; định dạng `station_id`, `message_id`, thời gian ISO 8601 UTC; `rainfall_mm`, `water_level_m` ≥ 0; `soil_moisture_percent` ∈ [0, 100]; `monsoon_season` ∈ {0, 1}; `schema_version` = 1.
-- **Spark** parse theo schema; bản tin không parse được đưa vào vùng **cách ly** (dead-letter), không làm dừng pipeline.
+- **Spark (tầng Bronze, mục 3.3)** ✅ parse theo schema; bản tin không parse được hoặc vi phạm quy tắc được đưa vào vùng **cách ly** (dead-letter) kèm lý do, không làm dừng pipeline. Kiểm tra ở Spark là bắt buộc dù Producer đã kiểm tra: Kafka nhận mọi byte, nên bản tin có thể đến từ nguồn khác hoặc bị gửi nhầm (phòng thủ nhiều lớp).
 - Schema Registry (kiểm tra ngay tại Kafka) đưa vào hướng phát triển.
 
 ### 3.2. Producer ✅ (TV1, `producer/producer.py`)
@@ -168,7 +170,23 @@ Kafka không tự kiểm tra nội dung bản tin, nên schema được thực t
 | Độ tin cậy | `acks=all` (broker ghi xong mới tính là thành công), `enable.idempotence=true` (gửi lại khi lỗi mạng không tạo bản tin trùng trong Kafka); kết thúc bằng `flush()` |
 | Chạy lại | Mỗi lần chạy lại Producer, bản tin được gửi thêm một lần (offset mới). Phía database chống trùng nhờ khóa chính (mục 8.4) |
 
----
+### 3.3. Tầng Bronze ✅ (TV1, `streaming/bronze.py`)
+
+| Quy định | Nội dung |
+|---|---|
+| Nguồn | Topic `sensor-raw` (thử nghiệm: `--topic sandbox`), đọc từ `kafka:9092`, `startingOffsets=earliest` (chỉ có tác dụng lần đầu) |
+| Micro-batch | Trigger 10 giây; tối đa 10.000 bản tin/lô (`maxOffsetsPerTrigger`); `failOnDataLoss=false` |
+| Bản tin hợp lệ | Parse được và: đủ `message_id`, `schema_version`, `station_id`, `event_time`, `sent_at`, `rainfall_mm`, `soil_moisture_percent`, `monsoon_season`; `schema_version` = 1; `event_time` dạng `yyyy-MM-ddTHH:mm:ssZ`, `sent_at` dạng `yyyy-MM-ddTHH:mm:ss.SSSZ`; `rainfall_mm`, `water_level_m` ≥ 0; `monsoon_season` ∈ {0, 1}; **key Kafka = `station_id`** |
+| Ghi | `foreachBatch`: hợp lệ → `data/lake/bronze/`, vi phạm → `data/lake/bronze_deadletter/`; Parquet, **phân vùng theo `ingest_date`** (ngày Spark nhận bản tin) |
+| Không sửa dữ liệu | Bronze giữ nguyên giá trị đã nhận (chỉ đổi chuỗi thời gian thành timestamp); **không loại trùng**: bản tin gửi lại hoặc lô xử lý lại sau sự cố đều được ghi, Silver loại trùng |
+| Chỉ số | Mỗi lô ghi 1 dòng `pipeline_metrics` với `stage = 'bronze'` (mục 8.1) |
+| Checkpoint | `data/lake/_checkpoints/bronze_<topic>/` |
+
+**Cột của `bronze/`:** `message_id`, `schema_version`, `station_id`, `event_time` (timestamp), `sent_at` (timestamp), `rainfall_mm`, `rainfall_forecast_next`, `soil_moisture_percent`, `monsoon_season`, `water_level_m`, `kafka_partition`, `kafka_offset`, `kafka_timestamp`, `ingested_at` (thời điểm Spark xử lý), `ingest_date` (cột phân vùng).
+
+**Cột của `bronze_deadletter/`:** `kafka_key`, `raw_value` (chuỗi gốc, giữ nguyên), `error_reason` (các lý do, ngăn cách bằng `; `, ví dụ `thieu sent_at; rainfall_mm am`), `kafka_partition`, `kafka_offset`, `kafka_timestamp`, `ingested_at`, `ingest_date`.
+
+**Vì sao phân vùng theo `ingest_date`** (không theo `basin`, `station_id` hay ngày đo): bản tin không có `basin`; Bronze là nhật ký "đã nhận gì, khi nào", nên được đọc lại theo khoảng thời gian nhận (xử lý lại, kiểm tra, xóa dữ liệu cũ); mỗi lô chỉ ghi vào một thư mục (ngày hiện tại) nên ít file nhỏ. Silver và Gold phân vùng theo `basin` để phục vụ truy vấn phân tích.
 
 ## 4. Topic Kafka ✅
 
@@ -340,7 +358,7 @@ Ghi chú về cột:
 - `predictions` lưu cả kịch bản A và B; `flood_alerts` chỉ chứa kịch bản B (mục 4.1).
 - `level_raw` = giá trị đo đã gắn nhiễu (`water_level_m` của bản tin), cho phép null.
 - `sent_at` (từ bản tin) và `ingested_at` (database tự điền `now()`) dùng để tính độ trễ: `ingested_at − sent_at`.
-- `stage` trong `pipeline_metrics`: `bronze`, `silver` hoặc `gold`, để đo riêng từng tầng.
+- `stage` trong `pipeline_metrics`: `bronze`, `silver` hoặc `gold`, để đo riêng từng tầng. `records`: số bản tin hợp lệ của lô; `throughput_rps` = `records` / thời gian xử lý lô (giây); `latency_ms`: độ trễ trung bình `ingested_at − sent_at` (từ lúc Producer gửi đến lúc tầng đó ghi xong). Lô đầu tiên sau khi job khởi động có độ trễ lớn nếu đọc bản tin tồn đọng.
 
 ### 8.2. Ràng buộc dữ liệu
 
@@ -376,7 +394,9 @@ Ghi chú về cột:
 | `data/raw/` | `station_daily_data_full.csv` gốc | CSV, phân cách `;` |
 | `data/raw/stations_clean.csv` | 50 trạm đã sửa tọa độ, quốc gia (TV2 cung cấp) | CSV |
 | `data/noisy/<version>/` | `readings.parquet` (bản tin nhiễu, mục 5.1), `ground_truth.parquet` (mục 5) | Parquet |
-| `data/lake/bronze/` | Bản tin thô từ Kafka | Parquet, partition theo `basin` |
+| `data/lake/bronze/` | Bản tin hợp lệ từ Kafka, kèm metadata Kafka (mục 3.3) | Parquet, partition theo `ingest_date` |
+| `data/lake/bronze_deadletter/` | Bản tin vi phạm schema: chuỗi gốc + lý do (mục 3.3) | Parquet, partition theo `ingest_date` |
+| `data/lake/_<topic>/` | Kết quả chạy thử trên topic khác `sensor-raw` (ví dụ `_sandbox/bronze`); xóa sau khi thử | Parquet |
 | `data/lake/silver/` | Dữ liệu đã lọc Kalman + cờ lỗi | Parquet, partition theo `basin` |
 | `data/lake/gold/` | Dự báo, cảnh báo | Parquet, partition theo `basin` |
 | `data/lake/_checkpoints/<tên-job>/` | Checkpoint của từng job Spark Streaming (offset đã xử lý) | Do Spark quản lý |
@@ -411,3 +431,5 @@ File trong `ml/artifacts/` phải giữ nguyên từng byte: Spark kiểm tra ch
 | v0.3 | 24/11/2026 | TV1 | Thêm Spark vào mục 2.1, 2.2; thêm mục 2.4 (quy tắc chạy job Spark, đường dẫn trong container, cấu hình mặc định, checkpoint); quy ước tên cột không trùng từ khóa SQL, tiền tố `kafka_` (mục 1); thêm đường dẫn checkpoint và `infra/spark/` (mục 9); cập nhật mục 10 |
 | v0.4 | 06/12/2026 | TV1 | Chốt Grafana (mục 2.1–2.3); thêm mount `./ml`, cách chạy module `ml/` trên cụm, ngoại lệ huấn luyện offline, quy tắc tạo SparkSession (mục 2.4); chốt `monsoon_season` (mục 3) và topic `flood-alerts`: chỉ kịch bản B (mục 4.1); thêm `flood_event_occurred` vào ground truth và quy tắc dữ liệu nhiễu 1 dòng/ngày, lỗi mất số liệu là null (mục 5); thêm mục 7.1 (module học máy, lịch sử 7 ngày ở tầng Gold, kiểm thử chấp nhận); cập nhật bên ghi bảng `predictions`, `flood_alerts` (mục 8.1); thêm `ml/artifacts`, `ml/reports` (mục 9); cập nhật mục 10 |
 | v0.5 | 06/12/2026 | TV1 | Thêm thư viện venv (mục 2.1); làm rõ `rainfall_forecast_next` là đầu vào giả lập dự báo thời tiết (mục 3); Producer kiểm tra JSON Schema `sensor_raw.v1.json` (mục 3.1); thêm mục 3.2 (Producer); đường dẫn `data/noisy/<version>/`, cột `noise_version`, thêm mục 5.1 (`readings.parquet`); chốt tham số noise v1 và kết quả (mục 6.1); thêm file của module nhiễu và Producer (mục 9); đóng việc 5 (schema) và 7 (`station_name` đã xác nhận đúng với `01_schema.sql`) ở mục 10 |
+| v0.6 | 07/12/2026 | TV1 | Quy tắc checkpoint: một checkpoint cho một job, xóa checkpoint sau `docker compose down` (mục 2.4); kiểm tra schema phía Spark đã xong (mục 3.1); thêm mục 3.3 (tầng Bronze: quy tắc hợp lệ, cột, dead-letter, phân vùng theo `ingest_date` và lý do); giải thích các cột `pipeline_metrics` (mục 8.1); Bronze phân vùng theo `ingest_date`, thêm `bronze_deadletter/` và thư mục chạy thử (mục 9) |
+| v0.7 | 08/12/2026 | TV1 | Thêm mục 3.4: luồng xử lý của tầng Bronze, bảng so sánh ba tầng Bronze/Silver/Gold (dữ liệu, xử lý, nơi lưu, ý nghĩa nghiệp vụ, người dùng) và nguyên tắc chung |
