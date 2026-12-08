@@ -77,9 +77,9 @@ CSV station_daily_data_full.csv  (dữ liệu "thật")
 [Kafka]  topic: sensor-raw  (key = station_id, 5 partition)
       │
       ▼
-[Spark Structured Streaming]
+[Spark Structured Streaming]  streaming/pipeline.py: một ứng dụng, mỗi tầng một truy vấn + checkpoint riêng
       ├─ Parse + kiểm tra schema           → Bronze (dữ liệu thô) + dead-letter (bản tin lỗi)
-      ├─ Kalman filter theo từng trạm      → Silver (dữ liệu đã lọc + cờ cảm biến hỏng)
+      ├─ Kalman filter theo từng trạm      → Silver (dữ liệu đã lọc + cờ cảm biến hỏng), đọc Parquet Bronze
       └─ Đặc trưng + mô hình dự báo        → Gold (dự báo, xác suất ngập)
                └─ xác suất > ngưỡng ─────→ [Kafka] topic: flood-alerts
       │
@@ -92,7 +92,7 @@ CSV station_daily_data_full.csv  (dữ liệu "thật")
 | Module sinh nhiễu (`common/noise.py`) | Đọc CSV, gắn nhiễu và lỗi cảm biến theo `noise_config.yaml`, ghi dữ liệu nhiễu và ground truth ra Parquet. Chạy trong container Spark (pandas) |
 | Producer (`producer/producer.py`) | Đọc Parquet nhiễu, kiểm tra từng bản tin với JSON Schema, gửi vào Kafka theo nhịp tăng tốc (ví dụ 1 giây = 1 ngày). Chạy trên máy (venv) |
 | Kafka | Tầng tiếp nhận: tách rời nguồn và nơi xử lý, làm bộ đệm, giữ thứ tự theo trạm, cho phép phát lại |
-| Spark Structured Streaming | Xử lý luồng: kiểm tra schema, Kalman filter, tạo đặc trưng, dự báo, phát cảnh báo |
+| Spark Structured Streaming | Xử lý luồng: kiểm tra schema, Kalman filter, tạo đặc trưng, dự báo, phát cảnh báo. Các tầng chạy trong một ứng dụng `streaming/pipeline.py` |
 | PostgreSQL | Lưu kết quả để dashboard truy vấn |
 | Parquet (Bronze / Silver / Gold) | Kho dữ liệu dạng file. Bronze chia partition theo ngày nhận (`ingest_date`); Silver, Gold theo lưu vực (`basin`) |
 | Grafana | Dashboard: bản đồ trạm, mực nước thô/lọc/dự báo, cảnh báo, trạng thái cảm biến. Đọc PostgreSQL bằng user **chỉ đọc** `grafana_reader` |
@@ -113,34 +113,46 @@ bigdata-floodPrediction/
 ├── data/                     # KHÔNG đưa lên Git
 │   ├── raw/                  # CSV gốc, stations_clean.csv
 │   ├── noisy/v1/             # readings.parquet + ground_truth.parquet (sinh bằng common/noise.py)
+│   ├── eda/, reports/        # bảng thống kê EDA, bảng điểm Kalman (TV2)
 │   └── lake/                 # Parquet + checkpoint của Spark Streaming
 │       ├── bronze/               # bản tin hợp lệ (partition ingest_date)
 │       ├── bronze_deadletter/    # bản tin lỗi + lý do
-│       ├── silver/, gold/        # (bước 8b, 8c)
+│       ├── silver/               # đã lọc Kalman + cờ lỗi (partition basin)
+│       ├── gold/                 # dự báo, cảnh báo (bước 8c)
+│       ├── clean/, silver_batch/ # dữ liệu sạch; Kalman dạng batch 2000–2024 (TV2)
 │       ├── _sandbox/             # kết quả chạy thử trên topic sandbox (xóa sau khi thử)
-│       └── _checkpoints/         # checkpoint của từng job
+│       └── _checkpoints/         # checkpoint của từng truy vấn (bronze_<topic>, silver_<topic>)
 ├── infra/
 │   ├── postgres/init/        # script khởi tạo database (chạy khi volume còn rỗng)
 │   │   ├── 01_schema.sql         # tạo 5 bảng, khóa, ràng buộc, chỉ mục
-│   │   └── 02_grafana_reader.sh  # tạo user chỉ đọc cho Grafana
+│   │   ├── 02_grafana_reader.sh  # tạo user chỉ đọc cho Grafana
+│   │   └── 03_seed_stations.sql  # nạp 50 trạm (sinh từ stations_clean.csv)
 │   ├── spark/                # Dockerfile + spark-defaults.conf của image Spark
 │   └── grafana/provisioning/ # cấu hình Grafana nạp tự động khi khởi động
 │       ├── datasources/          # postgres.yaml: kết nối FloodDB
 │       └── dashboards/
 │           ├── provider.yaml     # nơi Grafana tìm file dashboard
 │           └── json/             # các dashboard (.json) xuất từ Grafana
-├── common/                   # code dùng chung                       (TV1)
+├── common/                   # code dùng chung                       (TV1, TV2)
 │   ├── noise_config.yaml     # tham số sinh nhiễu (phiên bản, seed, tỷ lệ lỗi)
 │   ├── noise.py              # module sinh dữ liệu nhiễu + ground truth
+│   ├── kalman.py             # Kalman filter + phát hiện cảm biến hỏng (TV2)
+│   ├── kalman_fit.py, kalman_params.json  # ước lượng tham số; tham số 50 trạm (TV2)
+│   ├── spark_utils.py        # tiện ích Spark dùng chung (TV2)
 │   └── schemas/
 │       └── sensor_raw.v1.json  # JSON Schema của bản tin sensor-raw
 ├── producer/                 # (TV1)
 │   ├── producer.py           # phát lại dữ liệu nhiễu vào Kafka
 │   └── kafka_smoke_test.py   # thử gửi/nhận Kafka
 ├── streaming/                # job Spark (batch + Structured Streaming) (TV1, nhúng Kalman của TV2)
+│   ├── pipeline.py           # chạy Bronze + Silver trong một ứng dụng Spark
 │   ├── bronze.py             # tầng Bronze: Kafka -> parse, kiểm tra -> Parquet + dead-letter
+│   ├── silver.py             # tầng Silver: Parquet Bronze -> Kalman (có trạng thái) -> Parquet + sensor_readings
+│   ├── tv2_*.py              # job của TV2: làm sạch, ước lượng/chạy Kalman batch, mẫu streaming
 │   └── *_test.py             # các job thử (smoke test, Kafka -> PostgreSQL)
 ├── notebooks/                # EDA, Kalman                           (TV2)
+├── docs/                     # hướng dẫn và số liệu báo cáo phần TV2
+├── tests/                    # kiểm thử nhanh hàm Kalman (pytest)
 └── ml/                       # đặc trưng, huấn luyện, đánh giá, dự báo (TV3)
     ├── config.py, features.py, metrics.py   # cấu hình, đặc trưng, chỉ số
     ├── run_stage1_baselines.py, train_models.py, plot_reports.py
@@ -215,11 +227,13 @@ bigdata-floodPrediction/
 | Phát lại (replay) | Producer chỉ phát giai đoạn vận hành 25/12/2021 → 31/12/2024 (tập test cộng 7 ngày làm nóng). Train/validation được xử lý theo lô từ Parquet. Nhịp gửi giữ bằng đồng hồ `time.monotonic()`: đo thời gian gửi một ngày, chỉ ngủ phần còn lại |
 | Ground truth | Nhãn lỗi được ghi ra file riêng, **không gửi kèm bản tin**. Bộ lọc làm việc "mù"; ground truth chỉ dùng ở cuối để chấm điểm (RMSE, Precision/Recall), nối với kết quả theo `message_id` |
 | Kalman filter | Vừa **làm sạch** (nhiễu, spike, mất gói) vừa **phát hiện bất thường** qua innovation (stuck, drift, dropout). Dùng lượng mưa làm biến điều khiển, nên chỉ gắn nhiễu cho mực nước |
-| Bronze / Silver / Gold | Kiến trúc medallion: Bronze = dữ liệu thô; Silver = đã làm sạch, đã lọc; Gold = đã tổng hợp, dự báo, sẵn sàng cho dashboard. Ý nghĩa nghiệp vụ: xem ngay dưới bảng; chi tiết luồng xử lý và so sánh ba tầng: [CONTRACT.md](CONTRACT.md) mục 3.3, 3.4 |
+| Bronze / Silver / Gold | Kiến trúc medallion: Bronze = dữ liệu thô; Silver = đã làm sạch, đã lọc; Gold = đã tổng hợp, dự báo, sẵn sàng cho dashboard. Ý nghĩa nghiệp vụ: xem ngay dưới bảng; chi tiết luồng xử lý và so sánh ba tầng: [CONTRACT.md](CONTRACT.md) mục 3.3–3.5 |
 | Parquet và partition | Lưu theo cột, nén, giữ schema. `partitionBy("basin")` tạo thư mục con theo lưu vực (`basin=Mekong/`…); lọc theo lưu vực thì Spark chỉ đọc đúng thư mục đó (**partition pruning**) |
 | Chọn cột partition | Chọn theo (1) cách dữ liệu **được đọc** (lọc theo cột nào nhiều nhất), (2) số giá trị khác nhau **vừa phải**, (3) cách dữ liệu **được ghi**. Mỗi lô streaming ghi ít nhất một file vào **mỗi** thư mục nó chạm tới: partition theo `station_id` thì mỗi lô 10 giây tạo tới 50 file chỉ vài dòng (**vấn đề file nhỏ**, đọc chậm, tốn tài nguyên). Bronze dùng `ingest_date`: mỗi lô chỉ ghi vào thư mục ngày hiện tại, và Bronze được đọc lại theo thời gian nhận (xử lý lại, kiểm tra, xóa dữ liệu cũ). Silver, Gold dùng `basin` (10 giá trị) cho truy vấn phân tích theo lưu vực |
 | Dead-letter | Vùng cách ly bản tin lỗi: giữ **nguyên chuỗi gốc** và **lý do lỗi**, để pipeline không dừng vì một bản tin hỏng và vẫn tra được đã nhận gì. Spark vẫn kiểm tra dù Producer đã kiểm tra, vì Kafka nhận mọi byte (phòng thủ nhiều lớp) |
-| Bronze không loại trùng | Bronze ghi lại **mọi** bản tin đã nhận, kể cả bản tin gửi lại hoặc lô xử lý lại sau sự cố. Loại trùng theo (`station_id`, `event_time`) ở Silver; PostgreSQL chặn thêm bằng khóa chính |
+| Bronze không loại trùng | Bronze ghi lại **mọi** bản tin đã nhận, kể cả bản tin gửi lại hoặc lô xử lý lại sau sự cố. Loại trùng theo (`station_id`, `event_time`) ở Silver, ba lớp: trạng thái Kalman bỏ ngày đã xử lý, bỏ bản trùng trong cùng lô, khóa chính PostgreSQL |
+| Silver đọc Bronze | Silver đọc **luồng file** Parquet của Bronze (không đọc lại Kafka): không phải parse, kiểm tra lại; mỗi chu kỳ chỉ lấy file mới. Luồng file bắt buộc có schema khai báo trước (`BRONZE_DDL`), vì cấu trúc truy vấn phải cố định từ lúc khởi động, khi thư mục Bronze có thể còn rỗng |
+| Kalman trong luồng | Bộ lọc cần kết quả của ngày trước, nên Silver dùng `applyInPandasWithState`: gom bản tin theo trạm, gọi hàm Kalman với **trạng thái** của lô trước (lưu trong checkpoint) rồi cập nhật trạng thái mới |
 
 **Ý nghĩa nghiệp vụ của từng tầng:**
 
@@ -253,6 +267,10 @@ bigdata-floodPrediction/
 | Một checkpoint, một job | Hai job cùng một checkpoint sẽ ghi đè offset của nhau, nên Spark chặn: `Multiple streaming queries are concurrently using ...` |
 | `maxOffsetsPerTrigger` | Giới hạn số bản tin mỗi lô (dự án: 10.000), để lô đầu tiên khi có nhiều bản tin tồn đọng không quá lớn |
 | Exactly-once | Checkpoint **cộng với** ghi idempotent (khóa chính + `ON CONFLICT DO NOTHING`) mới bảo đảm mỗi bản tin được ghi đúng một lần, kể cả khi xử lý lại |
+| Truy vấn có trạng thái | `applyInPandasWithState` giữ trạng thái theo khóa (trạm) trong **state store** nằm ở checkpoint. Số partition của state store = `spark.sql.shuffle.partitions` ở lần chạy đầu và bị khóa trong checkpoint; dự án đặt 10 (`--conf`) thay vì 200 mặc định |
+| Nhiều truy vấn, một ứng dụng | Một SparkSession chạy được nhiều truy vấn streaming, mỗi truy vấn một checkpoint; `spark.streams.awaitAnyTermination()` dừng cả ứng dụng khi một truy vấn lỗi. Dự án gộp Bronze + Silver vào `pipeline.py` để chỉ có một driver |
+| Luồng đọc file và file nhỏ | Mỗi chu kỳ, luồng file **liệt kê toàn bộ** thư mục nguồn để tìm file mới; càng nhiều file nhỏ thì liệt kê càng chậm (cảnh báo `FileStreamSource: Listed N file(s) in ... ms`, chậm hơn nữa trên bind mount của Docker Desktop). Bronze gộp mỗi lô thành 1 file bằng `coalesce(1)` (gộp partition, không shuffle) |
+| Ghi PostgreSQL từ executor | Spark JDBC không hỗ trợ `ON CONFLICT`, nên Silver dùng `foreachPartition` + `psycopg2.extras.execute_values`: mỗi partition mở một kết nối, ghi theo lô, song song trên executor |
 | Một ứng dụng, một SparkSession | Mỗi lần `spark-submit` là một ứng dụng riêng với **một** SparkSession. Gọi `getOrCreate()` lần hai trả về session đã có: cấu hình tĩnh (`master`, `spark.driver.memory`) bị bỏ qua, nhưng cấu hình `spark.sql.*` vẫn ghi đè. Vì vậy module thư viện không tự tạo session, và code chạy trên cụm không đặt cấu hình riêng |
 | `spark.driver.memory` | Chỉ có tác dụng khi đặt **trước** lúc JVM khởi động: qua `spark-submit --driver-memory` hoặc khi chạy `python` trực tiếp. Đặt trong code của job chạy bằng `spark-submit` thì vô tác dụng (driver giữ mặc định 1 GB) |
 | Huấn luyện offline, dự báo online | Mô hình được huấn luyện một lần trên dữ liệu lịch sử (batch, có thể chạy local trên máy đủ RAM), lưu thành `PipelineModel`; job streaming chỉ **nạp** mô hình và gọi `transform()` trên cụm. Muốn học thêm dữ liệu mới thì huấn luyện lại định kỳ từ tầng Silver rồi khởi động lại job để nạp mô hình mới |
@@ -353,7 +371,7 @@ Toàn bộ hạ tầng chạy trong Docker, mô tả trong `docker-compose.yml`:
 | `kafka` | `apache/kafka:3.9.0` | Cụm Kafka **1 nút**, chế độ KRaft (vừa broker vừa controller); 3 listener; tắt tự tạo topic; heap giới hạn 512 MB | Không có volume: dữ liệu mất khi xóa container (có thể phát lại từ CSV) |
 | `kafka-init` | `apache/kafka:3.9.0` | Init container: chờ Kafka healthy, tạo 3 topic rồi tự thoát | — |
 | `kafka-ui` | `provectuslabs/kafka-ui:v0.7.2` | Giao diện web quản trị Kafka; RAM giới hạn 512 MB | — |
-| `postgres` | `postgres:16` | Database kết quả, múi giờ UTC; ở lần khởi tạo đầu tự chạy `01_schema.sql` (5 bảng) và `02_grafana_reader.sh` (user chỉ đọc); RAM giới hạn 512 MB | Named volume `pg_data`: dữ liệu giữ lại khi tắt hệ thống |
+| `postgres` | `postgres:16` | Database kết quả, múi giờ UTC; ở lần khởi tạo đầu tự chạy `01_schema.sql` (5 bảng), `02_grafana_reader.sh` (user chỉ đọc) và `03_seed_stations.sql` (50 trạm); RAM giới hạn 512 MB | Named volume `pg_data`: dữ liệu giữ lại khi tắt hệ thống |
 | `spark-master` | `floodprediction/spark:3.5.3` (build từ `infra/spark/Dockerfile`) | Master của cụm Spark standalone; đồng thời là nơi chạy **driver** khi `spark-submit`; nhận biến `POSTGRES_*`; RAM giới hạn 1,5 GB | Bind mount `streaming/`, `common/`, `data/`, `ml/`; named volume `spark_ivy` (lưu đệm connector) |
 | `spark-worker` | `floodprediction/spark:3.5.3` | Worker đăng ký với `spark://spark-master:7077`, cung cấp **2 nhân, 2 GB** cho executor; RAM container giới hạn 2,5 GB | Bind mount `streaming/`, `common/`, `data/`, `ml/` (cùng đường dẫn với master) |
 | `grafana` | `grafana/grafana:11.3.0` | Dashboard; chờ PostgreSQL healthy; nạp datasource `FloodDB` và dashboard từ `infra/grafana/provisioning/`; RAM giới hạn 256 MB | Named volume `grafana_data` (database nội bộ của Grafana); bind mount thư mục provisioning (chỉ đọc) |
@@ -396,7 +414,7 @@ Thứ tự Docker Compose thực hiện:
 
 1. Tạo mạng nội bộ `floodprediction-bigdata_default` và các volume `pg_data`, `spark_ivy`, `grafana_data` (nếu chưa có).
 2. Khởi động `kafka` và `postgres`; mỗi dịch vụ tự kiểm tra sức khỏe (healthcheck).
-3. Nếu volume `pg_data` còn rỗng: `postgres` chạy `01_schema.sql` rồi `02_grafana_reader.sh`.
+3. Nếu volume `pg_data` còn rỗng: `postgres` chạy `01_schema.sql`, `02_grafana_reader.sh` rồi `03_seed_stations.sql`.
 4. Khi `kafka` **healthy**: khởi động `kafka-ui` và chạy `kafka-init` để tạo topic.
 5. Khi `postgres` **healthy**: khởi động `grafana`, nạp datasource và dashboard từ thư mục provisioning.
 6. Khởi động `spark-master`, rồi `spark-worker` đăng ký với master.
@@ -437,8 +455,11 @@ PostgreSQL:
 # Phải có 5 bảng
 docker exec -it postgres psql -U <POSTGRES_USER> -d <POSTGRES_DB> -c "\dt"
 
+# Bảng stations phải có 50 trạm (câu SQL đưa qua đường ống, xem mục 9)
+"SELECT count(*) FROM stations;" | docker exec -i postgres sh -c 'psql -U $POSTGRES_USER -d $POSTGRES_DB'
+
 # User grafana_reader đăng nhập được QUA MẠNG bằng mật khẩu trong .env (phải in ra 1 dòng, không báo lỗi xác thực)
-docker exec postgres sh -c 'PGPASSWORD=$GRAFANA_DB_PASSWORD psql -h postgres -U grafana_reader -d $POSTGRES_DB -c "SELECT 1;"'
+"SELECT 1;" | docker exec -i postgres sh -c 'PGPASSWORD=$GRAFANA_DB_PASSWORD psql -h postgres -U grafana_reader -d $POSTGRES_DB'
 ```
 
 Spark:
@@ -581,16 +602,38 @@ Chạy trên máy, trong venv, từ thư mục gốc dự án. Cần có `data/n
 - Kiểm tra trên Kafka UI (Topics → tên topic → Messages): key là mã trạm, value đủ 10 trường; tìm `"water_level_m":null` để thấy bản tin mất số liệu. Số bản tin theo partition: `kafka-get-offsets.sh` (mục 9).
 - Chưa chạy vào `sensor-raw` khi chưa có job streaming: Kafka không có volume, `docker compose down` là mất hết bản tin.
 
-### 7.5. Job streaming tầng Bronze (TV1)
+### 7.5. Pipeline streaming: tầng Bronze + Silver (TV1)
 
-Chạy trong container, **một terminal riêng** (dừng bằng `Ctrl+C`). Producer chạy song song ở terminal khác (venv).
+Bronze và Silver chạy trong **một ứng dụng Spark** (`streaming/pipeline.py`), mỗi tầng là một truy vấn streaming với checkpoint riêng. Chạy trong container, **một terminal riêng** (dừng bằng `Ctrl+C`); Producer chạy song song ở terminal khác (venv). Chi tiết: [CONTRACT.md](CONTRACT.md) mục 2.4, 3.3–3.5.
+
+**Điều kiện trước khi chạy** (làm một lần; `pg` là hàm tắt ở mục 9, *PostgreSQL*):
+
+1. Bảng `stations` có đủ 50 trạm: `sensor_readings` có khóa ngoại tới bảng này, và Silver lấy `basin` từ đây. Database tạo mới thì `03_seed_stations.sql` tự chạy; database đã có thì nạp tay rồi kiểm tra (10 lưu vực, tổng 50 trạm):
+
+   ```powershell
+   docker exec postgres sh -c 'psql -U $POSTGRES_USER -d $POSTGRES_DB -f /docker-entrypoint-initdb.d/03_seed_stations.sql'
+   "SELECT basin, count(*) FROM stations GROUP BY basin ORDER BY 1;" | pg
+   ```
+
+2. Database tạo trước CONTRACT v0.8 thì thêm cột `fault_reason`:
+
+   ```powershell
+   "ALTER TABLE sensor_readings ADD COLUMN IF NOT EXISTS fault_reason TEXT;" | pg
+   ```
+
+**Chạy:**
 
 | Việc | Lệnh |
 |---|---|
-| Chạy thử trên `sandbox` (ghi vào `data/lake/_sandbox/`) | `docker exec -it spark-master /opt/spark/bin/spark-submit /opt/app/streaming/bronze.py --topic sandbox` |
-| Chạy thật trên `sensor-raw` | `docker exec -it spark-master /opt/spark/bin/spark-submit /opt/app/streaming/bronze.py` |
+| Thử trên `sandbox` (ghi vào `data/lake/_sandbox/`) | `docker exec -it -w /opt/app -e PYTHONPATH=/opt/app spark-master /opt/spark/bin/spark-submit --conf spark.sql.shuffle.partitions=10 streaming/pipeline.py --topic sandbox` |
+| Chạy thật trên `sensor-raw` | Như trên, bỏ `--topic sandbox` |
+| Chỉ Bronze | `docker exec -it spark-master /opt/spark/bin/spark-submit /opt/app/streaming/bronze.py --topic sandbox` |
+| Chỉ Silver: xử lý hết Bronze đang có rồi dừng | `docker exec -w /opt/app -e PYTHONPATH=/opt/app spark-master /opt/spark/bin/spark-submit --conf spark.sql.shuffle.partitions=10 streaming/silver.py --topic sandbox --available-now` |
 
-- Mỗi lô in một dòng: `[bronze] batch N: hợp lệ X, dead-letter Y, ...s, độ trễ TB ... ms`. Lô đọc bản tin vừa gửi có độ trễ dưới khoảng 10 giây (chu kỳ trigger).
+- `-w /opt/app -e PYTHONPATH=/opt/app`: để Python tìm thấy package `streaming`, `common`. `--conf spark.sql.shuffle.partitions=10`: bắt buộc, vì số partition của trạng thái Kalman bị khóa trong checkpoint Silver; `pipeline.py` báo lỗi nếu thiếu.
+- Mỗi lô in một dòng: `[bronze] batch N: hợp lệ X, dead-letter Y, ...` và `[silver] batch N: X dòng, Y cờ lỗi, ... s, trễ TB ... ms`. Lô đầu tiên sau khi khởi động có độ trễ lớn nếu đọc bản tin tồn đọng.
+- Producer chạy 1 ngày/giây: Bronze khoảng 500 bản tin/lô, độ trễ ~6 s; Silver độ trễ ~20–25 s (Producer → PostgreSQL).
+- Phát lại bản tin đã xử lý: Bronze vẫn ghi (không loại trùng), Silver **không in lô nào** (Kalman bỏ ngày đã xử lý), số dòng `sensor_readings` không đổi.
 - Thử dead-letter: gửi bản tin sai thẳng vào topic, không qua Producer:
 
   ```powershell
@@ -598,8 +641,34 @@ Chạy trong container, **một terminal riêng** (dừng bằng `Ctrl+C`). Prod
   ```
 
   rồi gõ ví dụ `ASIA_0002:day khong phai json`, `Ctrl+C` để thoát.
-- Kiểm tra kết quả và chỉ số: mục 9 (*Spark*). Chạy lại job khi không có bản tin mới thì **không có lô nào** (checkpoint đã ghi nhớ offset).
-- Dọn sau khi thử: `docker exec spark-master rm -rf /opt/app/data/lake/_sandbox /opt/app/data/lake/_checkpoints/bronze_sandbox` và `DELETE FROM pipeline_metrics;` trong `psql`.
+- Kiểm tra kết quả và chỉ số: mục 9 (*Spark*, *PostgreSQL*). Chạy lại khi không có bản tin mới thì **không có lô nào** (checkpoint đã ghi nhớ).
+- Dọn sau khi thử (lệnh `DELETE` xóa **toàn bộ** dữ liệu hai bảng: chỉ dùng khi bảng đang chứa dữ liệu thử):
+
+  ```powershell
+  docker exec spark-master rm -rf /opt/app/data/lake/_sandbox /opt/app/data/lake/_checkpoints/bronze_sandbox /opt/app/data/lake/_checkpoints/silver_sandbox
+  "DELETE FROM sensor_readings; DELETE FROM pipeline_metrics;" | pg
+  ```
+
+**Sinh lại `03_seed_stations.sql`** khi TV2 cập nhật `data/raw/stations_clean.csv` (sinh bằng `streaming/tv2_clean_dataset.py`). Chạy trong PowerShell từ thư mục gốc dự án, rồi nạp lại như bước 1 ở trên và commit file:
+
+```powershell
+$rows = Import-Csv data\raw\stations_clean.csv -Encoding UTF8 | ForEach-Object {
+    $name    = $_.station_name -replace "'", "''"
+    $country = $_.country -replace "'", "''"
+    $lat = if ($_.lat) { $_.lat } else { 'NULL' }
+    $lon = if ($_.lon) { $_.lon } else { 'NULL' }
+    "  ('$($_.station_id)', '$name', '$($_.basin)', '$country', $lat, $lon)"
+}
+$sql = "-- 50 tram tu data/raw/stations_clean.csv (TV2). Sinh lai khi file CSV thay doi.`n" +
+       "INSERT INTO stations (station_id, station_name, basin, country, lat, lon) VALUES`n" +
+       ($rows -join ",`n") + "`n" +
+       "ON CONFLICT (station_id) DO UPDATE SET station_name = EXCLUDED.station_name, basin = EXCLUDED.basin,`n" +
+       "    country = EXCLUDED.country, lat = EXCLUDED.lat, lon = EXCLUDED.lon;`n"
+[IO.File]::WriteAllText("$PWD\infra\postgres\init\03_seed_stations.sql", $sql, (New-Object System.Text.UTF8Encoding $false))
+```
+
+- Dấu `'` trong tên được nhân đôi để câu SQL không vỡ; `ON CONFLICT ... DO UPDATE` cho phép nạp lại nhiều lần.
+- Ghi UTF-8 **không BOM**: ký tự BOM ở đầu file làm `psql` báo lỗi cú pháp.
 
 ---
 
@@ -697,7 +766,32 @@ UNION ALL SELECT 'flood_alerts', COUNT(*) FROM flood_alerts
 UNION ALL SELECT 'pipeline_metrics', COUNT(*) FROM pipeline_metrics;
 ```
 
-Truy vấn có dấu ngoặc kép (ví dụ tên cột trùng từ khóa SQL) nên gõ **trong `psql` tương tác** thay vì `psql -c "..."`: PowerShell không dùng `\` làm ký tự thoát và có thể bỏ mất dấu `"` lồng bên trong, nên câu lệnh dễ bị cắt.
+**Chạy câu lệnh SQL từ terminal PowerShell: hai cách**
+
+PowerShell 5.1 làm mất dấu `"` nằm bên trong tham số khi gọi chương trình ngoài (`docker`). Lệnh dạng `docker exec postgres sh -c 'psql ... -c "ALTER TABLE ..."'` vì vậy bị cắt: `sh` tách câu SQL theo dấu cách và `psql` chỉ nhận chữ đầu tiên (`syntax error at end of input`, `LINE 1: ALTER`). Dùng một trong hai cách sau:
+
+| Cách | Khi nào dùng | Cách làm |
+|---|---|---|
+| 1. `psql` tương tác | Gõ nhiều lệnh liên tiếp, xem kết quả dài, dùng lệnh `\d`… | `docker exec -it postgres sh -c 'psql -U $POSTGRES_USER -d $POSTGRES_DB'`, gõ SQL kết thúc bằng `;`, thoát bằng `\q` |
+| 2. Đưa SQL qua đường ống | Một câu lệnh, chép từ tài liệu, chạy lặp lại | Khai báo hàm tắt `pg` (mỗi cửa sổ terminal một lần), rồi `"<câu SQL>;" \| pg` |
+
+```powershell
+# Khai báo hàm tắt (mỗi cửa sổ terminal một lần)
+function pg { $input | docker exec -i postgres sh -c 'psql -U $POSTGRES_USER -d $POSTGRES_DB' }
+
+# Dùng
+"SELECT count(*) FROM stations;" | pg
+"\d sensor_readings" | pg
+"SELECT stage, count(*) FROM pipeline_metrics GROUP BY stage;" | pg
+
+# Chạy cả một file .sql có sẵn trong container (không có dấu nháy lồng nhau nên không cần đường ống)
+docker exec postgres sh -c 'psql -U $POSTGRES_USER -d $POSTGRES_DB -f /docker-entrypoint-initdb.d/03_seed_stations.sql'
+```
+
+- `$input` là dữ liệu đưa vào hàm qua dấu `|`; `docker exec -i` mở đầu vào chuẩn của container để `psql` đọc câu SQL từ đó. Câu SQL không đi qua tham số dòng lệnh nên không bị mất dấu nháy.
+- `$POSTGRES_USER`, `$POSTGRES_DB` nằm trong nháy đơn nên PowerShell để nguyên; shell **trong container** thay bằng giá trị của nó (PowerShell không đọc `.env`).
+- Muốn có sẵn hàm `pg` ở mọi terminal: thêm dòng `function pg {...}` vào file profile của PowerShell (`notepad $PROFILE`, tạo file nếu chưa có).
+- Cách 2 không dùng cho việc cần tương tác (phân trang `(END)`, nhập mật khẩu). Trong chuỗi `"..."` của PowerShell, `$` có nghĩa là biến: câu SQL có `$` thì dùng cách 1.
 
 ### Spark
 
@@ -718,7 +812,7 @@ docker compose restart spark-master spark-worker
 docker compose logs -f spark-worker
 ```
 
-Job streaming: xóa thư mục `data/lake/_checkpoints/<tên-job>/` khi muốn đọc lại topic từ đầu (dữ liệu sẽ bị ghi lại nếu đích không idempotent), và **luôn xóa sau `docker compose down`**.
+Job streaming: xóa thư mục `data/lake/_checkpoints/<tên-job>/` khi muốn đọc lại topic từ đầu (dữ liệu sẽ bị ghi lại nếu đích không idempotent), và **luôn xóa sau `docker compose down`** với truy vấn đọc Kafka (`bronze_<topic>`). Checkpoint `silver_<topic>` đọc file Bronze nên giữ nguyên.
 
 Tầng Bronze:
 
@@ -731,6 +825,26 @@ docker exec spark-master python3 -c "import pandas as pd; v=pd.read_parquet('/op
 
 # Xóa checkpoint của job Bronze (sau docker compose down hoặc khi muốn đọc lại từ đầu)
 docker exec spark-master rm -rf /opt/app/data/lake/_checkpoints/bronze_sensor-raw
+```
+
+Pipeline Bronze + Silver (`pg`: hàm tắt ở mục 9, *PostgreSQL*):
+
+```powershell
+# Chạy Bronze + Silver (thử trên sandbox)
+docker exec -it -w /opt/app -e PYTHONPATH=/opt/app spark-master /opt/spark/bin/spark-submit --conf spark.sql.shuffle.partitions=10 streaming/pipeline.py --topic sandbox
+
+# Thư mục Silver: phải có các thư mục basin=...
+Get-ChildItem data\lake\_sandbox\silver
+
+# sensor_readings: số dòng, khoảng ngày, số cờ lỗi; null_loc phải bằng 0
+"SELECT count(*) AS dong, count(DISTINCT station_id) AS tram, min(event_time), max(event_time), sum(fault_flag) AS co_loi, count(*) FILTER (WHERE level_raw IS NULL) AS null_raw, count(*) FILTER (WHERE level_filtered IS NULL) AS null_loc FROM sensor_readings;" | pg
+"SELECT fault_reason, count(*) FROM sensor_readings GROUP BY 1 ORDER BY 2 DESC;" | pg
+
+# Tóm tắt chỉ số theo tầng (bỏ lô 0, thường chứa bản tin tồn đọng)
+"SELECT stage, count(*) AS so_lo, sum(records) AS ban_ghi, round(avg(latency_ms)) AS tre_tb_ms, round(avg(throughput_rps)) AS rps_tb FROM pipeline_metrics WHERE batch_id > 0 GROUP BY stage;" | pg
+
+# Xóa checkpoint Silver: đọc lại toàn bộ Bronze, Kalman bắt đầu lại từ trạng thái ban đầu
+docker exec spark-master rm -rf /opt/app/data/lake/_checkpoints/silver_sensor-raw
 ```
 
 Chỉ số pipeline (trong `psql`):
@@ -799,6 +913,7 @@ docker compose logs grafana | Select-String -Pattern "provisioning|datasource|er
 | Topic rỗng sau khi bật lại hệ thống | Kafka không có volume, `down` xóa hết bản tin | Gửi lại dữ liệu (ví dụ `python producer\kafka_smoke_test.py` cho `sandbox`) |
 | Producer đứng yên hoặc in `[LỖI GỬI] ... Message timed out` | Kafka chưa chạy hoặc chưa healthy | `docker compose ps -a`, chờ `kafka` healthy rồi chạy lại |
 | Producer in `[SAI SCHEMA] ...` | Bản tin không khớp `sensor_raw.v1.json` (thiếu trường, sai kiểu, giá trị âm…) | Bản tin đó không được gửi. Kiểm tra dữ liệu nhiễu hoặc hàm `to_message`; schema là nguồn sự thật, chỉ sửa khi đổi CONTRACT mục 3 |
+| Producer in `Failed to acquire idempotence PID from broker ... Coordinator load in progress: retrying` | Broker vừa khởi động; bộ phận cấp Producer ID (cần cho `enable.idempotence`) còn đang nạp trạng thái | Không cần xử lý: thư viện tự thử lại. Kiểm tra dòng cuối `Kết thúc: ... lỗi gửi 0` |
 | `FileNotFoundError: data/noisy/v1/readings.parquet` | Chưa sinh dữ liệu nhiễu, hoặc chạy Producer không ở thư mục gốc dự án | Chạy `common/noise.py` (mục 7.1); `cd` về thư mục gốc dự án |
 
 ### PostgreSQL
@@ -808,7 +923,8 @@ docker compose logs grafana | Select-String -Pattern "provisioning|datasource|er
 | Sửa `01_schema.sql` nhưng bảng không thay đổi | Script khởi tạo chỉ chạy khi volume còn rỗng | Khi chưa có dữ liệu thật: `docker compose down -v` rồi `up -d`; khi đã có dữ liệu: chạy tay bằng `psql` |
 | Đổi `POSTGRES_USER` / `POSTGRES_DB` / `POSTGRES_PASSWORD` nhưng không đăng nhập được qua mạng | User, database, mật khẩu chỉ được đặt ở lần khởi tạo đầu | Đổi mật khẩu: `ALTER ROLE ... WITH PASSWORD '...';`. Đổi user/database: `down -v` rồi `up -d` (khi chưa có dữ liệu thật) |
 | `docker exec ... psql` không hỏi mật khẩu dù đã đặt | Kết nối từ bên trong container được tin cậy (`trust`) | Hành vi đúng. Kiểm tra mật khẩu bằng kết nối qua mạng (`psql -h postgres`) |
-| `psql: warning: extra command-line argument ... ignored`, `unterminated quoted identifier` | PowerShell cắt chuỗi tại dấu `\"` | Gõ truy vấn trong `psql` tương tác (mục 9); đặt tên cột không trùng từ khóa SQL |
+| `psql: warning: extra command-line argument ... ignored`, `unterminated quoted identifier`, `syntax error at end of input` (`LINE 1: ALTER`) | PowerShell 5.1 làm mất dấu `"` lồng trong `'...'`, câu SQL bị cắt | Gõ trong `psql` tương tác, hoặc đưa SQL qua đường ống `"..." \| pg` (mục 9, *PostgreSQL*); đặt tên cột không trùng từ khóa SQL |
+| `insert or update on table "sensor_readings" violates foreign key constraint`, hoặc Silver báo `Bảng stations rỗng` | Bảng `stations` chưa có trạm | Nạp `03_seed_stations.sql` (mục 7.5) |
 | `permission denied for table ...` khi dùng `grafana_reader` | User chỉ có quyền đọc | Hành vi đúng. Ghi dữ liệu bằng user chủ |
 | `role "-d" does not exist` khi chạy `psql -U $env:POSTGRES_USER ...` | PowerShell không đọc `.env`, biến rỗng nên `-U` nhận nhầm chữ `-d` | Dùng biến bên trong container: `docker exec -it postgres sh -c 'psql -U $POSTGRES_USER -d $POSTGRES_DB'` |
 
@@ -826,6 +942,10 @@ docker compose logs grafana | Select-String -Pattern "provisioning|datasource|er
 | Số bản tin hợp lệ ở Bronze nhiều hơn dự kiến, có `message_id` trùng | Producer chạy lại cùng khoảng ngày, hoặc lô được xử lý lại | Hành vi đúng: Bronze không loại trùng, Silver mới loại |
 | `ChecksumException: Checksum error: .../ml/artifacts/models/...` khi nạp mô hình | Git trên Windows đổi LF→CRLF trong file metadata của mô hình | Thêm `ml/artifacts/** binary` vào `.gitattributes`, rồi `Remove-Item -Recurse -Force ml\artifacts` và `git checkout -- ml/artifacts`. Kiểm tra: `git ls-files --eol <file>` không còn `w/crlf` |
 | `OutOfMemoryError: Java heap space` (`executor driver` trên `spark-master`) khi chạy `ml/train_models.py` | Job chạy local trong container 1,5 GB; huấn luyện cần ≥ 4 GB | Huấn luyện trên máy cá nhân (mục 7.3) |
+| `WARN FileStreamSource: Listed N file(s) in ... ms` khi chạy pipeline | Silver liệt kê thư mục Bronze mỗi chu kỳ; nhiều file nhỏ, bind mount của Docker Desktop chậm | Cảnh báo hiệu năng, không phải lỗi. Bronze ghi 1 file/lô (`coalesce(1)`); dọn `_sandbox` sau khi thử |
+| `ModuleNotFoundError: No module named 'streaming'` (hoặc `'common'`) khi chạy `pipeline.py`, `silver.py` | Python không thấy package ở thư mục gốc | Thêm `-w /opt/app -e PYTHONPATH=/opt/app` vào `docker exec` (mục 7.5) |
+| `AssertionError: Thêm --conf spark.sql.shuffle.partitions=10` | Chạy `pipeline.py` thiếu cấu hình | Thêm `--conf spark.sql.shuffle.partitions=10` sau `spark-submit` |
+| Silver không in lô nào dù Bronze vẫn nhận bản tin | Bản tin phát lại có `event_time` ≤ ngày cuối Silver đã xử lý | Hành vi đúng (chống trùng). Muốn lọc lại từ đầu: xóa checkpoint `silver_<topic>` và dữ liệu `sensor_readings` tương ứng |
 | `ModuleNotFoundError: No module named 'ml'` khi chạy script `ml/` trong container | Python không thấy package `ml` | Thêm `-w /opt/app -e PYTHONPATH=/opt/app` vào `docker exec` (mục 7.3) |
 | `ModuleNotFoundError: No module named 'pandas'` khi chạy script `ml/` trên Windows | Chạy bằng venv của Producer | Chạy trong container (mục 7.3) |
 
@@ -896,6 +1016,9 @@ Sao lưu trước khi chạy `docker compose down -v` hoặc trước các thay 
 - **Mỗi job streaming một thư mục checkpoint riêng**; không xóa checkpoint của job thật nếu không chủ động muốn xử lý lại.
 - **Tên cột không trùng từ khóa SQL**; cột lấy từ metadata Kafka dùng tiền tố `kafka_`.
 - **Trước khi chạy job mới**, xem http://localhost:8080 để chắc không còn ứng dụng cũ bị treo.
+- **Pipeline streaming chạy bằng `streaming/pipeline.py`** với `--conf spark.sql.shuffle.partitions=10`; không đổi số này khi còn checkpoint Silver.
+- **Đổi cột của Bronze thì sửa `BRONZE_DDL` cùng lúc** (Silver đọc Bronze theo schema này).
+- **Chạy SQL từ PowerShell** bằng `psql` tương tác hoặc qua đường ống (`"..." | pg`); không lồng dấu `"` trong `'...'`.
 - **Dừng job streaming bằng `Ctrl+C`** trong terminal đang chạy, không đóng tab khi job còn chạy. **Sau `docker compose down`, xóa checkpoint** của các job đọc Kafka.
 - **Module thư viện không tự tạo SparkSession**; code chạy trên cụm không đặt `master`, `spark.driver.memory`, `spark.sql.*` (nguồn cấu hình duy nhất là `spark-defaults.conf`).
 - **`ml/artifacts/` chỉ thay đổi kèm kiểm thử chấp nhận** trên cụm (mục 7.3).

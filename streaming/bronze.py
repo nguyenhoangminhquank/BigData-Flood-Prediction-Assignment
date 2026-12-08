@@ -31,6 +31,14 @@ SENSOR_SCHEMA = StructType([
 REQUIRED = ["message_id", "schema_version", "station_id", "event_time", "sent_at",
             "rainfall_mm", "soil_moisture_percent", "monsoon_season"]
 
+# Schema Parquet tầng Bronze (khớp bronze.py); khai báo sẵn để chạy được khi Bronze còn rỗng
+BRONZE_DDL = ("message_id string, schema_version int, station_id string, "
+              "event_time timestamp, sent_at timestamp, rainfall_mm double, "
+              "rainfall_forecast_next double, soil_moisture_percent double, "
+              "monsoon_season int, water_level_m double, kafka_partition int, "
+              "kafka_offset long, kafka_timestamp timestamp, ingested_at timestamp, "
+              "ingest_date date")
+
 
 def parse_and_validate(raw):
     """Thêm cột dữ liệu đã parse và cột error_reason (chuỗi rỗng = hợp lệ)."""
@@ -88,8 +96,8 @@ def make_batch_handler(out_dir, dead_dir):
                 .select("kafka_key", "raw_value", "error_reason",
                         "kafka_partition", "kafka_offset", "kafka_timestamp", "ingested_at", "ingest_date"))
 
-        valid.write.mode("append").partitionBy("ingest_date").parquet(out_dir)
-        dead.write.mode("append").partitionBy("ingest_date").parquet(dead_dir)
+        valid.coalesce(1).write.mode("append").partitionBy("ingest_date").parquet(out_dir)
+        dead.coalesce(1).write.mode("append").partitionBy("ingest_date").parquet(dead_dir)
 
         stats = valid.agg(F.count("*").alias("n"),
                           F.avg(F.unix_millis("ingested_at") - F.unix_millis("sent_at")).alias("lat")).first()
@@ -104,25 +112,16 @@ def make_batch_handler(out_dir, dead_dir):
     return handle
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--topic", default="sensor-raw")
-    ap.add_argument("--trigger", default="10 seconds")
-    args = ap.parse_args()
-
+def start_bronze(spark, topic="sensor-raw", trigger="10 seconds"):
+    """Khởi động truy vấn Bronze trên SparkSession có sẵn; trả về StreamingQuery."""
     # Topic thử nghiệm ghi ra thư mục riêng để không lẫn với dữ liệu thật
-    root = LAKE if args.topic == "sensor-raw" else f"{LAKE}/_{args.topic}"
+    root = LAKE if topic == "sensor-raw" else f"{LAKE}/_{topic}"
     out_dir, dead_dir = f"{root}/bronze", f"{root}/bronze_deadletter"
-    checkpoint = f"{LAKE}/_checkpoints/bronze_{args.topic}"
-
-    spark = SparkSession.builder.appName(f"bronze-{args.topic}").getOrCreate()
-    spark.sparkContext.setLogLevel("WARN")
-    assert spark.sparkContext.master.startswith("spark://"), spark.sparkContext.master
-    assert spark.conf.get("spark.sql.session.timeZone") == "UTC"
+    checkpoint = f"{LAKE}/_checkpoints/bronze_{topic}"
 
     raw = (spark.readStream.format("kafka")
            .option("kafka.bootstrap.servers", "kafka:9092")
-           .option("subscribe", args.topic)
+           .option("subscribe", topic)
            .option("startingOffsets", "earliest")      # chỉ có tác dụng lần chạy đầu (chưa có checkpoint)
            .option("maxOffsetsPerTrigger", 10000)      # tối đa 10.000 bản tin mỗi micro-batch
            .option("failOnDataLoss", "false")          # Kafka bị xóa (docker compose down) không làm job dừng
@@ -134,13 +133,26 @@ def main():
                    F.col("timestamp").alias("kafka_timestamp")))
 
     query = (raw.writeStream
+             .queryName(f"bronze_{topic}")
              .foreachBatch(make_batch_handler(out_dir, dead_dir))
              .option("checkpointLocation", checkpoint)
-             .trigger(processingTime=args.trigger)
+             .trigger(processingTime=trigger)
              .start())
-    print(f"Bronze đang chạy: topic={args.topic} -> {out_dir} | dead-letter -> {dead_dir} | checkpoint -> {checkpoint}")
-    query.awaitTermination()
+    print(f"Bronze đang chạy: topic={topic} -> {out_dir} | dead-letter -> {dead_dir} | checkpoint -> {checkpoint}")
+    return query
 
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--topic", default="sensor-raw")
+    ap.add_argument("--trigger", default="10 seconds")
+    args = ap.parse_args()
+
+    spark = SparkSession.builder.appName(f"bronze-{args.topic}").getOrCreate()
+    spark.sparkContext.setLogLevel("WARN")
+    assert spark.sparkContext.master.startswith("spark://"), spark.sparkContext.master
+    assert spark.conf.get("spark.sql.session.timeZone") == "UTC"
+    start_bronze(spark, args.topic, args.trigger).awaitTermination()
 
 if __name__ == "__main__":
     main()

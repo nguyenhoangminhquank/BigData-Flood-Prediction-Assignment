@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS sensor_readings (
     level_filtered  DOUBLE PRECISION,
     innovation      DOUBLE PRECISION,
     fault_flag      SMALLINT          NOT NULL DEFAULT 0 CHECK (fault_flag IN (0, 1)),
+    fault_reason   TEXT,   
     sent_at         TIMESTAMPTZ,
     ingested_at     TIMESTAMPTZ       NOT NULL DEFAULT now(),
     PRIMARY KEY (station_id, event_time)
