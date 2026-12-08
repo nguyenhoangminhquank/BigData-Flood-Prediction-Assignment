@@ -3,6 +3,8 @@
 Bài tập lớn môn **Big Data**. Hệ thống giả lập luồng dữ liệu từ các cảm biến mực nước, nâng chất lượng dữ liệu bằng **Kalman filter**, phát hiện cảm biến hỏng, dự báo mực nước và nguy cơ ngập ngày hôm sau, rồi phát cảnh báo sớm và hiển thị trên dashboard theo thời gian thực.
 
 > Tài liệu quy định dữ liệu trao đổi giữa các thành phần: **[CONTRACT.md](CONTRACT.md)**. Đọc file này trước khi viết code.
+>
+> Phần TV2 (làm sạch + EDA, Kalman filter + phát hiện cảm biến hỏng): **[docs/tv2_huong_dan.md](docs/tv2_huong_dan.md)**, số liệu báo cáo: **[docs/tv2_bao_cao_kalman.md](docs/tv2_bao_cao_kalman.md)**.
 
 ---
 

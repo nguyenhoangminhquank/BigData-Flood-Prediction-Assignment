@@ -13,3 +13,6 @@ data/noisy/*
 !data/noisy/.gitkeep
 data/lake/*
 !data/lake/.gitkeep
+data/eda/*
+data/reports/*
+.pytest_cache/
