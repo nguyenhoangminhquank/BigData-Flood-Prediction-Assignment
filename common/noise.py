@@ -219,8 +219,8 @@ def main():
     report(truth, drift_stations)
     out = Path(cfg["output_dir"])
     out.mkdir(parents=True, exist_ok=True)
-    readings.to_parquet(out / "readings.parquet", index=False)
-    truth.to_parquet(out / "ground_truth.parquet", index=False)
+    readings.to_parquet(out / "readings.parquet", index=False, coerce_timestamps="us", allow_truncated_timestamps=True)
+    truth.to_parquet(out / "ground_truth.parquet", index=False, coerce_timestamps="us", allow_truncated_timestamps=True)
     print(f"\nĐã ghi: {out / 'readings.parquet'}, {out / 'ground_truth.parquet'}")
 
 
