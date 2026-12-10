@@ -16,3 +16,5 @@ data/lake/*
 data/eda/*
 data/reports/*
 .pytest_cache/
+*.sql
+!infra/postgres/init/*.sql
