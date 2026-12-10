@@ -1,7 +1,7 @@
 # Hợp đồng giao diện (Interface Contract)
 
 Dự án: **Dự báo mực nước và nguy cơ ngập lụt từ dữ liệu cảm biến IoT**
-Phiên bản: **v0.9**
+Phiên bản: **v0.10**
 
 Tài liệu này quy định dữ liệu trao đổi giữa các thành phần của hệ thống và giữa các thành viên. Mọi thay đổi phải được cập nhật vào đây và thông báo cho cả nhóm **trước khi** sửa code.
 
@@ -249,7 +249,7 @@ Bronze **không sửa giá trị và không loại trùng**: giữ đúng nhữn
 | Lịch sử | JDBC từ `sensor_readings`: `event_time` từ (ngày sớm nhất của lô − 6 ngày) tới ngày muộn nhất của lô (dùng chỉ mục `idx_readings_event_time`), bỏ các dòng thuộc chính lô (`left_anti`), cột `station_id`, `event_time`, `rainfall_mm`, `level_filtered`. Đủ cho mọi đặc trưng cần lịch sử (`rain_lag_1/2`, `rain_sum_3d/7d`, `level_lag_1`); độ ẩm đất, dự báo mưa, mùa chỉ dùng ở ngày hiện tại nên lấy từ lô mới |
 | Điều kiện dự báo | Chỉ dòng **mới**, có đúng 6 dòng liền trước **và** dòng xa nhất cách đúng 6 ngày (đặc trưng của `ml/` đếm cửa sổ theo số dòng, thiếu một ngày sẽ tính sai). Kịch bản B bỏ dòng thiếu `rainfall_forecast_next` (ngày cuối chuỗi). 6 ngày đầu sau khi Producer bắt đầu không có dự báo |
 | Dự báo | `predictions` (A và B), `event_time` = ngày được dự báo (t+1); Parquet `gold/predictions/`, phân vùng theo `basin` |
-| Cảnh báo | **Chỉ kịch bản B** và `flood_prob` ≥ ngưỡng B: bảng `flood_alerts`, Parquet `gold/alerts/` (không phân vùng, ít dòng), topic cảnh báo (key = `station_id`, mục 4.1). `predict()` của `ml/` trả cảnh báo cả A và B, Gold tự lọc B |
+| Cảnh báo | **Chỉ kịch bản B** và `flood_prob` ≥ ngưỡng B: bảng `flood_alerts`, Parquet `gold/alerts/` (không phân vùng, ít dòng), topic cảnh báo (key = `station_id`, mục 4.1). `predict()` của `ml/` mặc định chỉ trả cảnh báo B (mục 7.1); Gold vẫn tự tạo cảnh báo B từ bảng dự báo đã cache để không chạy lại mô hình |
 | Topic cảnh báo | `--alert-topic`; mặc định `flood-alerts` khi `--topic sensor-raw`, `sandbox` khi chạy thử (không gửi dữ liệu thử vào `flood-alerts`, mục 4) |
 | Chỉ số | 1 dòng `pipeline_metrics` với `stage = 'gold'`: `records` = số dòng dự báo (A + B); `latency_ms` tính từ `sent_at` tới lúc Gold ghi xong |
 | Idempotent | Ghi PostgreSQL bằng `ON CONFLICT DO NOTHING`; Gold chỉ chạy khi Silver có dòng mới, nên bản tin phát lại không sinh dự báo hay cảnh báo mới |
@@ -398,7 +398,7 @@ Mục tiêu: khoảng **8–12% bản tin bất thường**, và mỗi loại l�
 | `fault_reason` | string | *(bổ sung v0.6)* Lý do gắn cờ: `spike`, `stuck`, `drift`, `dropout` (ghép bằng dấu phẩy nếu nhiều); rỗng khi bình thường (bảng `sensor_readings` lưu `NULL`) |
 
 - **Cài đặt ✅:** `common/kalman.py` — `make_batch_fn(cfg)` cho `applyInPandas`, `make_stateful_fn(cfg, cols)` cho `applyInPandasWithState`, `output_schema(input_schema)` trả về schema đầu ra (giữ mọi cột đầu vào + 5 cột trên). Hướng dẫn nhúng: `docs/tv2_huong_dan.md`.
-- **Nhúng vào pipeline ✅** *(v0.8)*: `streaming/silver.py` (mục 3.5). `streaming/tv2_kalman_stream.py` là bản mẫu và bài kiểm thử "streaming trùng khớp batch" của TV2, chỉ chạy với `--source file`.
+- **Nhúng vào pipeline ✅** *(v0.8)*: `streaming/silver.py` (mục 3.5). `streaming/tv2_kalman_stream.py` là bản mẫu và bài kiểm thử "streaming trùng khớp batch" của TV2, dùng `--source file`. *(v0.10)* Chế độ `--source kafka` có tham số `--topic` (mặc định `sensor-raw`; khi thử dùng `--topic sandbox`); phần so khớp với batch gọi `filter_station` cho từng trạm (không dùng `groupby().apply`, hết `DeprecationWarning` của pandas).
 - **Trạng thái giữ giữa các lô (streaming):** `STATE_DDL` = `x`, `P`, `anomaly_run` (số ngày bất thường liên tiếp), `last_event_ms` (event_time cuối đã xử lý, epoch ms) và các biến của bộ phát hiện `last_z`, `flat_run`, `null_run`, `ewma`, `bias_m`. Bản tin có `event_time` ≤ `last_event_ms` bị bỏ qua (phát lại an toàn).
 - **Tham số theo trạm ✅** (`a`, `b_rain`, `b_log`, `c_month[12]`, `s_month[12]`, `q_rain`, `q_log`, `r`) và ngưỡng phát hiện: `common/kalman_params.json`, sinh bởi `streaming/tv2_kalman_fit.py` từ noise v1, ước lượng **chỉ trên tập train 2000–2018**.
 - Hàm dùng tháng của `event_time` (UTC) để lấy hệ số mùa vụ, nên job phải chạy với `spark.sql.session.timeZone = UTC`.
@@ -410,12 +410,13 @@ Mục tiêu: khoảng **8–12% bản tin bất thường**, và mỗi loại l�
 | Mô hình | `ml/artifacts/models/{reg,clf}_scenario_{A,B}/`: Spark `PipelineModel` (Imputer → VectorAssembler → mô hình), huấn luyện offline (mục 2.4) |
 | Ngưỡng cảnh báo | `ml/artifacts/thresholds.yaml`, chọn trên tập validation (Recall ≥ 0,90, Precision cao nhất) |
 | Đặc trưng | `compute_gold_features(df, level_col="level_filtered")` trong `ml/inference.py`. Đầu vào: `station_id`, `event_time`, `rainfall_mm`, `soil_moisture_percent`, cột mực nước `level_col`, `rainfall_forecast_next`, `monsoon_season` (tùy chọn). Hàm **không** cần nhãn t+1 |
-| Dự báo | `FloodPredictor(scenarios=("A", "B")).predict(df)` trả về (`predictions_df`, `alerts_df`); `event_time` đầu ra đã cộng 1 ngày (ngày t+1) |
-| Ghi kết quả | `write_predictions_to_pg`, `write_alerts_to_pg` (idempotent), `write_alerts_to_kafka` (topic `flood-alerts`, chỉ kịch bản B) |
+| Dự báo | `FloodPredictor(scenarios=("A", "B")).predict(df, scenarios=None, alert_scenarios=("B",))` trả về (`predictions_df`, `alerts_df`). Mỗi kịch bản chạy **cả hai** mô hình: hồi quy cho `level_pred` (mực nước t+1), phân loại cho `flood_prob`; `event_time` đầu ra đã cộng 1 ngày (ngày t+1). *(v0.10)* `alerts_df` chỉ gồm các kịch bản trong `alert_scenarios` (mặc định chỉ B, mục 4.1), dòng có `flood_prob` ≥ ngưỡng; không có kịch bản nào thì trả DataFrame rỗng đúng 5 cột. Muốn so sánh cả A: `alert_scenarios=("A", "B")` |
+| Ghi kết quả | `write_predictions_to_pg`, `write_alerts_to_pg` (idempotent, `ON CONFLICT DO NOTHING`), `write_alerts_to_kafka(alerts_df, topic=...)` (mặc định `flood-alerts`; khi thử dùng `sandbox`). *(v0.10)* Hai hàm ghi PostgreSQL gửi `event_time` dạng chuỗi ISO 8601 kèm múi giờ (`yyyy-MM-dd'T'HH:mm:ss.SSSXXX`), không phụ thuộc múi giờ của container |
+| Cảnh báo dựa trên phân loại | Cảnh báo so `flood_prob` (phân loại) với ngưỡng, không suy từ `level_pred` (hồi quy): dataset không có mực nước báo động cho từng trạm, nhãn ngập gần như là ngưỡng của lượng mưa, và ngưỡng xác suất chỉnh được theo mục tiêu Recall ≥ 0,90. `level_pred` dùng cho dashboard và đánh giá RMSE/MAE |
 
 **Lịch sử cho đặc trưng trong luồng:** đặc trưng dùng tối đa 6 ngày trước (`rain_lag_2`, `rain_sum_7d`, `level_lag_1`). Mỗi micro-batch, tầng Gold đọc **6 ngày trước** lô từ bảng `sensor_readings`, gộp với dữ liệu mới, gọi `compute_gold_features`, rồi **chỉ dự báo cho các dòng mới** có đủ lịch sử. Các ngày đầu chuỗi chưa đủ lịch sử thì không dự báo. Cài đặt: `streaming/gold.py` *(v0.9)*, chi tiết ở mục 3.6.
 
-**Kiểm thử chấp nhận:** mỗi khi `ml/artifacts/` thay đổi, TV1 chạy `docker exec spark-master /opt/spark/bin/spark-submit /opt/app/ml/test_inference_docker.py --send-sandbox` trên cụm; chạy được mới merge vào `main`.
+**Kiểm thử chấp nhận:** mỗi khi `ml/artifacts/` thay đổi, TV1 chạy `docker exec spark-master /opt/spark/bin/spark-submit /opt/app/ml/test_inference_docker.py --send-sandbox` trên cụm; chạy được mới merge vào `main`. Thêm `--write-pg` để thử cả việc ghi PostgreSQL: kết quả đúng là `flood_alerts` chỉ có kịch bản B và `event_time` có giờ `00:00:00+00`. Tùy chọn này ghi vào **bảng thật**, nên phải dọn sau khi thử (README mục 7.5). *(v0.10)* Script không đặt `spark.sql.shuffle.partitions` trong code (mục 2.4).
 
 ---
 
@@ -512,6 +513,8 @@ File trong `ml/artifacts/` phải giữ nguyên từng byte: Spark kiểm tra ch
 | 2 | ~~Tham số sinh lỗi (mục 6.1); timestamp nano giây trong `noise.py`~~ ✅ v0.9: `noise.py` ghi micro giây (mục 5.1) | TV1 | — |
 | 4 | ~~Định dạng file `stations_clean.csv`; `03_seed_stations.sql`~~ ✅ v0.8: đã có `infra/postgres/init/03_seed_stations.sql` (mục 8.4) | TV1 | — |
 | 8 | ~~Tầng Gold: nguồn lịch sử và các cột cần~~ ✅ v0.9: đọc từ `sensor_readings`, chỉ cần mưa và `level_filtered` (mục 3.6) | TV1 + TV3 | — |
+| 9 | *(v0.10)* `ml/config.py`: `DATA_SILVER_DIR` đang trỏ `data/lake/silver/` (chỉ có giai đoạn 2022–2024 do pipeline ghi). Thí nghiệm theo lô "nhiễu vs đã lọc" nên đọc `data/lake/silver_batch/` (2000–2024, TV2) | TV3 | Trước khi viết chương đánh giá |
+| 10 | *(v0.10)* Đánh giá mô hình trên đầu vào **đã lọc**: mô hình huấn luyện với mực nước thật, trong luồng nhận `level_filtered` (sai số ~0,42 m). So dự báo của Gold sau lần chạy cuối với nhãn `flood_event_occurred` (t+1) | TV1 (số liệu) + TV3 (phân tích) | Sau lần chạy cuối |
 
 ---
 
@@ -529,3 +532,4 @@ File trong `ml/artifacts/` phải giữ nguyên từng byte: Spark kiểm tra ch
 | v0.7 | 08/12/2026 | TV1 | Thêm mục 3.4: luồng xử lý của tầng Bronze, bảng so sánh ba tầng Bronze/Silver/Gold (dữ liệu, xử lý, nơi lưu, ý nghĩa nghiệp vụ, người dùng) và nguyên tắc chung |
 | v0.8 | 09/12/2026 | TV1 | Pipeline Bronze + Silver chạy trong một ứng dụng `streaming/pipeline.py`, bắt buộc `spark.sql.shuffle.partitions = 10`, checkpoint Silver giữ nguyên sau `docker compose down` (mục 2.4); Bronze mỗi lô 1 file, hằng số `BRONZE_DDL` (mục 3.3); khôi phục mục 3.4 (bị mất khi gộp hai bản v0.6 của TV1 và TV2), Silver ✅; thêm mục 3.5 (tầng Silver: nguồn, Kalman có trạng thái, loại trùng ba lớp, ghi Parquet/PostgreSQL, kết quả kiểm thử); mục 7: nơi nhúng hàm Kalman; mục 8.1: cột `fault_reason`, bảng `stations` nạp bằng `03_seed_stations.sql`; mục 8.4: nạp `stations`, thêm cột trên database đã có; mục 9: thêm file và thư mục mới; mục 10: đóng #4, thêm #8; lịch sử: bổ sung dòng v0.6 của TV2 |
 | v0.9 | 10/12/2026 | TV1 | Pipeline gồm Gold, tham số `--alert-topic`, `--no-gold`, `--trigger` (mục 2.4); mục 3.4: Gold ✅; mục 3.5: Silver gọi Gold; thêm mục 3.6 (tầng Gold: chạy trong lô Silver, lịch sử từ `sensor_readings`, điều kiện đủ lịch sử, cảnh báo chỉ kịch bản B, topic cảnh báo khi thử, chỉ số, kết quả kiểm thử); mục 5.1: `event_time` ghi ở micro giây; mục 7.1: lịch sử 6 ngày, nơi cài đặt; mục 8.1: bên ghi `predictions`, `flood_alerts`, chỉ số `gold`; mục 9: `gold/predictions/`, `gold/alerts/`, `gold.py`, `_gold_smoke_test/`; mục 10: đóng #2, #8 |
+| v0.10 | 10/12/2026 | TV1 | Mục 3.6: `predict()` mặc định chỉ trả cảnh báo B; mục 7: `tv2_kalman_stream.py` có `--topic`, so khớp batch không dùng `groupby().apply`; mục 7.1: tham số `alert_scenarios` của `predict()`, mỗi kịch bản chạy cả hồi quy và phân loại, cảnh báo dựa trên phân loại và lý do, hàm ghi PostgreSQL gửi thời gian kèm múi giờ, `write_alerts_to_kafka` có tham số `topic`, kiểm thử chấp nhận với `--write-pg`, script không đặt `shuffle.partitions` trong code; mục 10: thêm #9 (`DATA_SILVER_DIR` của TV3), #10 (đánh giá mô hình trên `level_filtered`) |

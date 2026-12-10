@@ -78,7 +78,7 @@ def read_source(spark, args, base):
     if args.source == "kafka":
         raw = (spark.readStream.format("kafka")
                .option("kafka.bootstrap.servers", args.bootstrap)
-               .option("subscribe", "sensor-raw")
+               .option("subscribe", args.topic)
                .option("startingOffsets", "earliest")
                .option("maxOffsetsPerTrigger", args.max_offsets)
                .load())
@@ -102,6 +102,7 @@ def main() -> None:
     ap.add_argument("--available-now", action="store_true", help="xử lý hết dữ liệu hiện có rồi dừng")
     ap.add_argument("--verify", action="store_true", help="so khớp kết quả streaming với batch")
     ap.add_argument("--fresh", action="store_true", help="xóa checkpoint + đầu ra cũ trước khi chạy")
+    ap.add_argument("--topic", default="sensor-raw")
     args = ap.parse_args()
 
     spark = (SparkSession.builder.appName(f"tv2-kalman-stream-{args.source}")
@@ -149,8 +150,8 @@ def main() -> None:
     if args.verify:
         # Batch trên đúng dữ liệu đó, bắt đầu từ trạng thái ban đầu → phải trùng khớp từng dòng
         src = spark.read.schema(KALMAN_INPUT).parquet(os.path.join(base, "noisy", "stream_input")).toPandas()
-        batch = (src.groupby("station_id", group_keys=False)
-                 .apply(lambda g: filter_station(g, cfg)[0]).set_index("message_id").sort_index())
+        batch = (pd.concat([filter_station(g, cfg)[0] for _, g in src.groupby("station_id")])
+                 .set_index("message_id").sort_index())
         st = spark.read.parquet(out_path).toPandas().set_index("message_id").sort_index()
         assert len(st) == len(batch), f"Số dòng khác nhau: stream={len(st)}, batch={len(batch)}"
         diff = (st["level_filtered"] - batch["level_filtered"]).abs().max()
