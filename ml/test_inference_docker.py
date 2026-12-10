@@ -30,7 +30,6 @@ def main():
     spark = (
         SparkSession.builder
         .appName("ml-gold-inference-smoke-test")
-        .config("spark.sql.shuffle.partitions", "8")
         .getOrCreate()
     )
     spark.sparkContext.setLogLevel("WARN")
@@ -60,7 +59,7 @@ def main():
     alerts_df.cache()
 
     print(f"Tổng số dòng dự báo (A+B): {predictions_df.count()}")
-    print(f"Tổng số cảnh báo kích hoạt (A+B): {alerts_df.count()}")
+    print(f"Tổng số cảnh báo kích hoạt (B): {alerts_df.count()}")
 
     print("\n--- Mẫu bảng predictions (Kịch bản B, xác suất cao nhất) ---")
     (

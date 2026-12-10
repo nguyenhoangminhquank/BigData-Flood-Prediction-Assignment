@@ -9,6 +9,8 @@ from pyspark.ml.functions import vector_to_array
 from pyspark.sql import DataFrame, Window, functions as F
 from pyspark.sql.types import DoubleType, IntegerType
 
+TS_FMT = "yyyy-MM-dd'T'HH:mm:ss.SSSXXX"
+
 # Đảm bảo import được gói `ml` khi chạy qua `spark-submit /opt/app/ml/...`
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -92,12 +94,14 @@ class FloodPredictor:
         self,
         features_df: DataFrame,
         scenarios: Sequence[str] = None,
+        alert_scenarios: Sequence[str] = ("B",),
     ) -> Tuple[DataFrame, DataFrame]:
         """
         Chạy dự đoán trên DataFrame đã có đặc trưng tại ngày t.
         Trả về cặp (predictions_df, alerts_df) với:
           - event_time đã dịch sang NGÀY ĐƯỢC DỰ BÁO (t+1) đúng CONTRACT.md mục 4.1 & 8.1.
           - flood_prob được kẹp chặt trong [0.0, 1.0] đúng ràng buộc CHECK của PostgreSQL.
+          - alerts_df chỉ gồm các kịch bản trong `alert_scenarios` (mặc định chỉ B, CONTRACT mục 4.1).
         """
         active_scenarios = tuple(scenarios) if scenarios else self.scenarios
         pred_parts = []
@@ -118,7 +122,6 @@ class FloodPredictor:
 
             # 1. Hồi quy mực nước t+1
             reg_out = self.reg_models[sc].transform(df_sc)
-            # Xóa cột trung gian của Pipeline hồi quy trước khi qua Pipeline phân loại
             drop_tmp = [c for c in reg_out.columns if c.endswith("__imp") or c == "features"]
             reg_out = reg_out.drop(*drop_tmp)
 
@@ -130,7 +133,6 @@ class FloodPredictor:
             )
             thresh = self.thresholds[sc]
 
-            # event_time đầu ra = ngày t+1 (UTC) theo CONTRACT.md
             target_ts = F.expr("event_time + INTERVAL 1 DAY")
             base_cols = [
                 F.col("station_id"),
@@ -139,32 +141,36 @@ class FloodPredictor:
                 F.col("level_pred").cast(DoubleType()).alias("level_pred"),
                 prob_expr.cast(DoubleType()).alias("flood_prob"),
             ]
-            # Giữ lại basin nếu có để ghi Parquet Gold phân vùng theo lưu vực
             if "basin" in clf_out.columns:
                 base_cols.append(F.col("basin"))
 
             sc_preds = clf_out.select(*base_cols)
             pred_parts.append(sc_preds)
 
-            sc_alerts = (
-                sc_preds.filter(F.col("flood_prob") >= F.lit(thresh))
-                        .withColumn("threshold", F.lit(thresh).cast(DoubleType()))
-                        .select("station_id", "event_time", "scenario", "flood_prob", "threshold")
-            )
-            alert_parts.append(sc_alerts)
+            if sc in alert_scenarios:          # CONTRACT 4.1: chỉ phát cảnh báo kịch bản B
+                alert_parts.append(
+                    sc_preds.filter(F.col("flood_prob") >= F.lit(thresh))
+                            .withColumn("threshold", F.lit(thresh).cast(DoubleType()))
+                            .select("station_id", "event_time", "scenario", "flood_prob", "threshold")
+                )
 
         if not pred_parts:
             raise ValueError("Không có kịch bản nào chạy được do thiếu cột đầu vào.")
 
         predictions_df = pred_parts[0]
-        alerts_df = alert_parts[0]
-        for p, a in zip(pred_parts[1:], alert_parts[1:]):
+        for p in pred_parts[1:]:
             predictions_df = predictions_df.unionByName(p)
-            alerts_df = alerts_df.unionByName(a)
+
+        if alert_parts:
+            alerts_df = alert_parts[0]
+            for a in alert_parts[1:]:
+                alerts_df = alerts_df.unionByName(a)
+        else:   # không kịch bản nào được phát cảnh báo: trả DataFrame rỗng, đúng 5 cột
+            alerts_df = (predictions_df.limit(0)
+                         .withColumn("threshold", F.lit(None).cast(DoubleType()))
+                         .select("station_id", "event_time", "scenario", "flood_prob", "threshold"))
 
         return predictions_df, alerts_df
-
-
 def get_pg_config_from_env(host: str = "postgres", port: int = 5432) -> Dict[str, object]:
     """Đọc cấu hình kết nối PostgreSQL từ biến môi trường (chạy ở Driver)."""
     return {
@@ -183,7 +189,9 @@ def write_predictions_to_pg(predictions_df: DataFrame, pg_config: Dict[str, obje
         VALUES %s
         ON CONFLICT (station_id, event_time, scenario) DO NOTHING
     """
-    target_df = predictions_df.select("station_id", "event_time", "scenario", "level_pred", "flood_prob")
+    target_df = predictions_df.select(
+        "station_id", F.date_format("event_time", TS_FMT).alias("event_time"),
+        "scenario", "level_pred", "flood_prob")
 
     def _insert_partition(rows: Iterable) -> None:
         batch = [(r.station_id, r.event_time, r.scenario, r.level_pred, r.flood_prob) for r in rows]
@@ -210,7 +218,9 @@ def write_alerts_to_pg(alerts_df: DataFrame, pg_config: Dict[str, object]) -> No
         VALUES %s
         ON CONFLICT (station_id, event_time, scenario) DO NOTHING
     """
-    target_df = alerts_df.select("station_id", "event_time", "scenario", "flood_prob", "threshold")
+    target_df = alerts_df.select(
+        "station_id", F.date_format("event_time", TS_FMT).alias("event_time"),
+        "scenario", "flood_prob", "threshold")
 
     def _insert_partition(rows: Iterable) -> None:
         batch = [(r.station_id, r.event_time, r.scenario, r.flood_prob, r.threshold) for r in rows]
