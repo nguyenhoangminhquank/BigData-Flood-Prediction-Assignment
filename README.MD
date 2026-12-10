@@ -913,7 +913,27 @@ docker compose restart grafana
 # Xem log liên quan provisioning và lỗi
 docker compose logs grafana | Select-String -Pattern "provisioning|datasource|error"
 ```
+## Tóm tắt thay đổi (Grafana Dashboards — Provisioning JSON)
+Bổ sung 2 dashboard Grafana tự động nạp qua provisioning trong thư mục **Flood Prediction** (đọc PostgreSQL qua datasource `FloodDB` / user chỉ đọc `grafana_reader`):
 
+1. **`01_flood_monitoring.json` — Flood Monitoring & Early Warning** *(khung thời gian mặc định `2024-06-01` → `2024-12-31` UTC)*:
+   - Biến lọc động: `$basin` (Lưu vực), `$station_id` (Trạm theo lưu vực), `$scenario` (Kịch bản dự báo `B` / `A`).
+   - 4 KPI tổng quan: Số trạm theo dõi, Số cảnh báo lũ, Số bản ghi cảm biến lỗi (`fault_flag = 1`), Xác suất ngập cao nhất của trạm đang chọn.
+   - Bản đồ Geomap OpenStreetMap (50 trạm, tô màu theo xác suất ngập tối đa) + Bảng cảnh báo ngập sớm (`flood_alerts`).
+   - Biểu đồ chuỗi thời gian 3 đường: Mực nước thô (`level_raw`) vs. Đã lọc Kalman (`level_filtered`) vs. Dự báo ML (`level_pred`).
+   - Biểu đồ Lượng mưa & Xác suất ngập; biểu đồ Kalman Innovation & điểm phát hiện lỗi.
+   - Bảng nhật ký cảm biến bất thường (`fault_flag = 1`), hiển thị đầy đủ cột `fault_reason` (`dropout`, `stuck`, `spike`, `drift`).
+
+2. **`02_pipeline_health.json` — Streaming Pipeline Health & Metrics** *(khung thời gian `Last 1 hour`, tự làm mới `5s`)*:
+   - 4 KPI tổng quan: Tổng bản ghi `sensor_readings`, `predictions`, `flood_alerts` và độ trễ đầu–cuối trung bình (`ingested_at - sent_at`).
+   - Biểu đồ thông lượng (`throughput_rps`), độ trễ micro-batch (`latency_ms`) phân tách theo `stage` (`bronze`/`silver`/`gold`) và bảng chi tiết 50 micro-batch gần nhất từ `pipeline_metrics`.
+
+## Kiểm thử đã thực hiện
+- [x] Khởi động lại Grafana (`docker compose restart grafana`), xác nhận tự nạp sạch cả 2 dashboard trong thư mục **Flood Prediction**, không lỗi quyền `grafana_reader`.
+- [x] Kiểm chứng end-to-end với dữ liệu thật từ `03_seed_stations.sql`, `producer.py` → `streaming/pipeline.py` (`Bronze + Silver`, topic `sandbox`) và `ml/test_inference_docker.py --write-pg`.
+
+## Lưu ý sau khi pull
+- Chạy `docker compose restart grafana` và mở `http://localhost:3000` → **Dashboards → Flood Prediction** để sử dụng ngay.
 ---
 
 ## 10. Xử lý sự cố thường gặp
