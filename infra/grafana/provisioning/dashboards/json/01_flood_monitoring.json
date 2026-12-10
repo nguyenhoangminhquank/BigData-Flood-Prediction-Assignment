@@ -1,0 +1,437 @@
+{
+  "uid": "flood-monitoring-main",
+  "title": "01 - Flood Monitoring & Early Warning",
+  "description": "Giám sát mực nước (thô / Kalman / dự báo ML), bản đồ 50 trạm, cảnh báo ngập sớm và phát hiện cảm biến hỏng",
+  "tags": ["bigdata", "flood", "kalman", "ml"],
+  "timezone": "utc",
+  "schemaVersion": 39,
+  "version": 3,
+  "editable": true,
+  "refresh": "10s",
+  "time": {
+    "from": "2024-06-01T00:00:00.000Z",
+    "to": "2024-12-31T23:59:59.000Z"
+  },
+  "templating": {
+    "list": [
+      {
+        "name": "basin",
+        "label": "Lưu vực",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "flood-postgres"
+        },
+        "query": "SELECT DISTINCT basin FROM stations ORDER BY 1;",
+        "definition": "SELECT DISTINCT basin FROM stations ORDER BY 1;",
+        "refresh": 1,
+        "multi": true,
+        "includeAll": true,
+        "sort": 1
+      },
+      {
+        "name": "station_id",
+        "label": "Trạm quan trắc",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "flood-postgres"
+        },
+        "query": "SELECT station_id FROM stations WHERE basin IN (${basin:sqlstring}) ORDER BY 1;",
+        "definition": "SELECT station_id FROM stations WHERE basin IN (${basin:sqlstring}) ORDER BY 1;",
+        "refresh": 1,
+        "multi": false,
+        "includeAll": false,
+        "sort": 1
+      },
+      {
+        "name": "scenario",
+        "label": "Kịch bản dự báo",
+        "type": "custom",
+        "query": "B,A",
+        "current": {
+          "selected": true,
+          "text": "B",
+          "value": "B"
+        },
+        "options": [
+          { "selected": true, "text": "B", "value": "B" },
+          { "selected": false, "text": "A", "value": "A" }
+        ],
+        "multi": false,
+        "includeAll": false
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Số trạm theo dõi",
+      "gridPos": { "x": 0, "y": 0, "w": 6, "h": 4 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "flood-postgres" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "fixed", "fixedColor": "blue" },
+          "decimals": 0
+        }
+      },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "colorMode": "value", "graphMode": "none" },
+      "targets": [
+        {
+          "refId": "A",
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT COUNT(*) AS \"Trạm\" FROM stations WHERE basin IN (${basin:sqlstring});"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Cảnh báo lũ trong kỳ (Kịch bản $scenario)",
+      "gridPos": { "x": 6, "y": 0, "w": 6, "h": 4 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "flood-postgres" },
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 1 },
+              { "color": "red", "value": 10 }
+            ]
+          }
+        }
+      },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "colorMode": "background", "graphMode": "none" },
+      "targets": [
+        {
+          "refId": "A",
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT COUNT(*) AS \"Cảnh báo\" FROM flood_alerts a JOIN stations s ON a.station_id = s.station_id WHERE s.basin IN (${basin:sqlstring}) AND a.scenario = ${scenario:sqlstring} AND $__timeFilter(a.event_time);"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Bản ghi cảm biến bất thường (fault_flag = 1)",
+      "gridPos": { "x": 12, "y": 0, "w": 6, "h": 4 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "flood-postgres" },
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 1 },
+              { "color": "red", "value": 50 }
+            ]
+          }
+        }
+      },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "colorMode": "background", "graphMode": "none" },
+      "targets": [
+        {
+          "refId": "A",
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT COUNT(*) AS \"Lỗi cảm biến\" FROM sensor_readings r JOIN stations s ON r.station_id = s.station_id WHERE r.fault_flag = 1 AND s.basin IN (${basin:sqlstring}) AND $__timeFilter(r.event_time);"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Xác suất ngập cao nhất ($station_id)",
+      "gridPos": { "x": 18, "y": 0, "w": 6, "h": 4 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "flood-postgres" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 0.5 },
+              { "color": "red", "value": 0.85 }
+            ]
+          }
+        }
+      },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "colorMode": "background", "graphMode": "none" },
+      "targets": [
+        {
+          "refId": "A",
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT COALESCE(MAX(flood_prob), 0) AS \"Max Prob\" FROM predictions WHERE station_id = ${station_id:sqlstring} AND scenario = ${scenario:sqlstring} AND $__timeFilter(event_time);"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "geomap",
+      "title": "Bản đồ mạng lưới trạm quan trắc (màu theo xác suất ngập tối đa)",
+      "gridPos": { "x": 0, "y": 4, "w": 12, "h": 9 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "flood-postgres" },
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "max": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 0.5 },
+              { "color": "red", "value": 0.9 }
+            ]
+          }
+        }
+      },
+      "options": {
+        "view": { "id": "coords", "lat": 21.0, "lon": 96.0, "zoom": 4 },
+        "basemap": { "type": "osm-standard" },
+        "controls": { "showZoom": true, "mouseWheelZoom": true, "showAttribution": true },
+        "tooltip": { "mode": "details" },
+        "layers": [
+          {
+            "type": "markers",
+            "name": "Trạm quan trắc",
+            "location": { "mode": "coords", "latitude": "lat", "longitude": "lon" },
+            "tooltip": true,
+            "config": {
+              "showLegend": true,
+              "style": {
+                "color": { "field": "max_flood_prob", "fixed": "dark-green" },
+                "size": { "fixed": 7, "min": 5, "max": 14 },
+                "opacity": 0.9,
+                "symbol": { "fixed": "img/icons/marker/circle.svg", "mode": "fixed" }
+              }
+            }
+          }
+        ]
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT s.station_id, s.station_name, s.basin, s.country, s.lat, s.lon, COALESCE(p.max_flood_prob, 0) AS max_flood_prob, COALESCE(p.alert_days, 0) AS alert_days, COALESCE(r.fault_days, 0) AS fault_days FROM stations s LEFT JOIN (SELECT station_id, MAX(flood_prob) AS max_flood_prob, COUNT(*) FILTER (WHERE flood_prob >= 0.9) AS alert_days FROM predictions WHERE scenario = ${scenario:sqlstring} AND $__timeFilter(event_time) GROUP BY station_id) p ON s.station_id = p.station_id LEFT JOIN (SELECT station_id, COUNT(*) FILTER (WHERE fault_flag = 1) AS fault_days FROM sensor_readings WHERE $__timeFilter(event_time) GROUP BY station_id) r ON s.station_id = r.station_id WHERE s.basin IN (${basin:sqlstring});"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "table",
+      "title": "Bảng cảnh báo ngập sớm (Kịch bản $scenario)",
+      "gridPos": { "x": 12, "y": 4, "w": 12, "h": 9 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "flood-postgres" },
+      "fieldConfig": {
+        "defaults": { "custom": { "align": "auto", "filterable": true } },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "Xác suất (%)" },
+            "properties": [
+              { "id": "custom.cellOptions", "value": { "type": "color-background", "mode": "basic" } },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    { "color": "orange", "value": null },
+                    { "color": "red", "value": 90 }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": { "showHeader": true, "sortBy": [{ "displayName": "Ngày dự báo ngập", "desc": true }] },
+      "targets": [
+        {
+          "refId": "A",
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT a.event_time AS \"Ngày dự báo ngập\", a.station_id AS \"Mã trạm\", s.station_name AS \"Tên trạm\", s.basin AS \"Lưu vực\", a.scenario AS \"Kịch bản\", ROUND((a.flood_prob * 100)::numeric, 2) AS \"Xác suất (%)\", ROUND((a.threshold * 100)::numeric, 2) AS \"Ngưỡng (%)\" FROM flood_alerts a JOIN stations s ON a.station_id = s.station_id WHERE s.basin IN (${basin:sqlstring}) AND a.scenario = ${scenario:sqlstring} AND $__timeFilter(a.event_time) ORDER BY a.event_time DESC, a.flood_prob DESC LIMIT 100;"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Mực nước trạm $station_id: Thô (nhiễu) vs. Đã lọc (Kalman) vs. Dự báo (ML Kịch bản $scenario)",
+      "gridPos": { "x": 0, "y": 13, "w": 24, "h": 9 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "flood-postgres" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "lengthm",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 5,
+            "spanNulls": false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "Mực nước thô (nhiễu)" },
+            "properties": [
+              { "id": "color", "value": { "mode": "fixed", "fixedColor": "light-blue" } },
+              { "id": "custom.lineWidth", "value": 1 },
+              { "id": "custom.lineStyle", "value": { "fill": "dot", "dash": [2, 4] } }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "Mực nước đã lọc (Kalman)" },
+            "properties": [
+              { "id": "color", "value": { "mode": "fixed", "fixedColor": "blue" } },
+              { "id": "custom.lineWidth", "value": 2 }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "Mực nước dự báo (ML)" },
+            "properties": [
+              { "id": "color", "value": { "mode": "fixed", "fixedColor": "red" } },
+              { "id": "custom.lineWidth", "value": 2 }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max", "lastNotNull"] },
+        "tooltip": { "mode": "multi" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "editorMode": "code",
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "WITH r AS (SELECT event_time, level_raw, level_filtered FROM sensor_readings WHERE station_id = ${station_id:sqlstring} AND $__timeFilter(event_time)), p AS (SELECT event_time, level_pred FROM predictions WHERE station_id = ${station_id:sqlstring} AND scenario = ${scenario:sqlstring} AND $__timeFilter(event_time)) SELECT COALESCE(r.event_time, p.event_time) AS \"time\", r.level_raw AS \"Mực nước thô (nhiễu)\", r.level_filtered AS \"Mực nước đã lọc (Kalman)\", p.level_pred AS \"Mực nước dự báo (ML)\" FROM r FULL OUTER JOIN p ON r.event_time = p.event_time ORDER BY 1;"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Lượng mưa & Xác suất ngập — Trạm $station_id (Kịch bản $scenario)",
+      "gridPos": { "x": 0, "y": 22, "w": 12, "h": 8 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "flood-postgres" },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "lineWidth": 2 }
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "Xác suất ngập" },
+            "properties": [
+              { "id": "unit", "value": "percentunit" },
+              { "id": "min", "value": 0 },
+              { "id": "max", "value": 1 },
+              { "id": "color", "value": { "mode": "fixed", "fixedColor": "red" } },
+              { "id": "custom.axisPlacement", "value": "left" }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "Lượng mưa (mm)" },
+            "properties": [
+              { "id": "unit", "value": "lengthmm" },
+              { "id": "color", "value": { "mode": "fixed", "fixedColor": "semi-dark-blue" } },
+              { "id": "custom.drawStyle", "value": "bars" },
+              { "id": "custom.fillOpacity", "value": 40 },
+              { "id": "custom.axisPlacement", "value": "right" }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom" },
+        "tooltip": { "mode": "multi" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "editorMode": "code",
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "WITH r AS (SELECT event_time, rainfall_mm FROM sensor_readings WHERE station_id = ${station_id:sqlstring} AND $__timeFilter(event_time)), p AS (SELECT event_time, flood_prob FROM predictions WHERE station_id = ${station_id:sqlstring} AND scenario = ${scenario:sqlstring} AND $__timeFilter(event_time)) SELECT COALESCE(r.event_time, p.event_time) AS \"time\", p.flood_prob AS \"Xác suất ngập\", r.rainfall_mm AS \"Lượng mưa (mm)\" FROM r FULL OUTER JOIN p ON r.event_time = p.event_time ORDER BY 1;"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Kalman Innovation & Điểm phát hiện lỗi cảm biến — Trạm $station_id",
+      "gridPos": { "x": 12, "y": 22, "w": 12, "h": 8 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "flood-postgres" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "lengthm",
+          "custom": { "lineWidth": 1 }
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "Innovation (đo - dự đoán)" },
+            "properties": [
+              { "id": "color", "value": { "mode": "fixed", "fixedColor": "purple" } }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "Điểm phát hiện lỗi" },
+            "properties": [
+              { "id": "color", "value": { "mode": "fixed", "fixedColor": "red" } },
+              { "id": "custom.drawStyle", "value": "points" },
+              { "id": "custom.pointSize", "value": 7 }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom" },
+        "tooltip": { "mode": "multi" }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "editorMode": "code",
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "SELECT event_time AS \"time\", innovation AS \"Innovation (đo - dự đoán)\", CASE WHEN fault_flag = 1 THEN innovation ELSE NULL END AS \"Điểm phát hiện lỗi\" FROM sensor_readings WHERE station_id = ${station_id:sqlstring} AND $__timeFilter(event_time) ORDER BY event_time;"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "table",
+      "title": "Nhật ký cảm biến bất thường (fault_flag = 1)",
+      "gridPos": { "x": 0, "y": 30, "w": 24, "h": 8 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "flood-postgres" },
+      "fieldConfig": {
+        "defaults": { "custom": { "align": "auto", "filterable": true } }
+      },
+      "options": { "showHeader": true, "sortBy": [{ "displayName": "Thời điểm", "desc": true }] },
+      "targets": [
+        {
+          "refId": "A",
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT r.event_time AS \"Thời điểm\", r.station_id AS \"Mã trạm\", s.station_name AS \"Tên trạm\", s.basin AS \"Lưu vực\", r.fault_reason AS \"Lý do lỗi\", ROUND(r.level_raw::numeric, 2) AS \"Mực nước thô (m)\", ROUND(r.level_filtered::numeric, 2) AS \"Mực nước lọc (m)\", ROUND(r.innovation::numeric, 2) AS \"Innovation (m)\" FROM sensor_readings r JOIN stations s ON r.station_id = s.station_id WHERE r.fault_flag = 1 AND s.basin IN (${basin:sqlstring}) AND $__timeFilter(r.event_time) ORDER BY r.event_time DESC LIMIT 100;"
+        }
+      ]
+    }
+  ]
+}
