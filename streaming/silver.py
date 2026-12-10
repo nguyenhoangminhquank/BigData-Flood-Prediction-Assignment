@@ -69,19 +69,19 @@ def make_partition_writer(conf):
     return write_partition
 
 
-def write_metrics(conf, batch_id, records, rps, latency_ms):
+def write_metrics(conf, batch_id, records, rps, latency_ms, stage="silver"):
     conn = psycopg2.connect(**conf)
     try:
         with conn, conn.cursor() as cur:
             cur.execute("INSERT INTO pipeline_metrics "
                         "(batch_id, stage, records, throughput_rps, latency_ms, measured_at) "
-                        "VALUES (%s, 'silver', %s, %s, %s, now())",
-                        (batch_id, records, rps, latency_ms))
+                        "VALUES (%s, %s, %s, %s, %s, now())",
+                        (batch_id, stage, records, rps, latency_ms))
     finally:
         conn.close()
 
 
-def make_batch_handler(out_dir, stations, conf):
+def make_batch_handler(out_dir, stations, conf, gold = None):
     write_partition = make_partition_writer(conf)
 
     def handle(batch, batch_id):
@@ -115,11 +115,13 @@ def make_batch_handler(out_dir, stations, conf):
         write_metrics(conf, batch_id, n, n / elapsed if elapsed > 0 else None, latency)
         print(f"[silver] batch {batch_id}: {n} dòng, {flags} cờ lỗi, "
               f"{elapsed:.1f} s, trễ TB {latency:.0f} ms")
+        if gold is not None:
+            gold(df, batch_id)
         batch.unpersist()
     return handle
 
 
-def start_silver(spark, topic="sensor-raw", trigger="10 seconds", available_now=False):
+def start_silver(spark, topic="sensor-raw", trigger="10 seconds", available_now=False, gold = None):
     """Khởi động truy vấn Silver trên SparkSession có sẵn; trả về StreamingQuery."""
     root = LAKE if topic == "sensor-raw" else os.path.join(LAKE, f"_{topic}")
     bronze_dir = os.path.join(root, "bronze")
@@ -141,7 +143,7 @@ def start_silver(spark, topic="sensor-raw", trigger="10 seconds", available_now=
 
     writer = (silver.writeStream
               .queryName(f"silver_{topic}")
-              .foreachBatch(make_batch_handler(silver_dir, stations, conf))
+              .foreachBatch(make_batch_handler(silver_dir, stations, conf, gold))
               .option("checkpointLocation", ckpt))
     writer = (writer.trigger(availableNow=True) if available_now
               else writer.trigger(processingTime=trigger))

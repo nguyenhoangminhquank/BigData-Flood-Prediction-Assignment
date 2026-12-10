@@ -1,7 +1,7 @@
 # Hợp đồng giao diện (Interface Contract)
 
 Dự án: **Dự báo mực nước và nguy cơ ngập lụt từ dữ liệu cảm biến IoT**
-Phiên bản: **v0.8**
+Phiên bản: **v0.9**
 
 Tài liệu này quy định dữ liệu trao đổi giữa các thành phần của hệ thống và giữa các thành viên. Mọi thay đổi phải được cập nhật vào đây và thông báo cho cả nhóm **trước khi** sửa code.
 
@@ -104,8 +104,8 @@ Các biến `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` cũng được t
 - **Job streaming:** mỗi job có thư mục checkpoint riêng `data/lake/_checkpoints/<tên-job>/`. Offset đã đọc từ Kafka lưu trong checkpoint, không lưu ở consumer group. Xóa checkpoint làm job đọc lại từ đầu topic và **ghi trùng** nếu đích không ghi idempotent: chỉ xóa khi chủ động muốn xử lý lại.
 - **Một checkpoint chỉ cho một job đang chạy:** hai job cùng checkpoint thì Spark báo `Multiple streaming queries are concurrently using ...` và dừng. Dừng job streaming bằng `Ctrl+C`, kiểm tra http://localhost:8080 không còn ứng dụng trước khi chạy lại.
 - **Sau `docker compose down`** (Kafka mất toàn bộ bản tin, topic tạo lại từ offset 0): **phải xóa checkpoint** của các job đọc Kafka. Nếu không, job tiếp tục từ offset cũ và **bỏ qua** bản tin mới; tùy chọn `failOnDataLoss=false` chỉ giúp job không dừng, không giúp đọc lại từ đầu. Checkpoint `silver_<topic>` đọc file Bronze, không đọc Kafka, nên **giữ nguyên**.
-- **Pipeline streaming chạy trong một ứng dụng** `streaming/pipeline.py` *(v0.8)*: Bronze và Silver (sau này thêm Gold), mỗi tầng là một truy vấn streaming với checkpoint riêng:
-  `docker exec -it -w /opt/app -e PYTHONPATH=/opt/app spark-master /opt/spark/bin/spark-submit --conf spark.sql.shuffle.partitions=10 streaming/pipeline.py [--topic sandbox]`
+- **Pipeline streaming chạy trong một ứng dụng** `streaming/pipeline.py` *(v0.8, v0.9)*: hai truy vấn streaming (Bronze, Silver), mỗi truy vấn một checkpoint riêng; tầng Gold chạy bên trong lô của Silver (mục 3.6):
+  `docker exec -it -w /opt/app -e PYTHONPATH=/opt/app spark-master /opt/spark/bin/spark-submit --conf spark.sql.shuffle.partitions=10 streaming/pipeline.py [--topic sandbox] [--alert-topic <topic>] [--no-gold] [--trigger "20 seconds"]`
   Một ứng dụng = một driver: tiết kiệm RAM của `spark-master` và đúng quy tắc một ứng dụng trên cụm. `-w /opt/app -e PYTHONPATH=/opt/app` để Python tìm thấy package `streaming`, `common`.
 - **`spark.sql.shuffle.partitions = 10` bắt buộc với pipeline:** truy vấn có trạng thái (Silver) ghi số partition của kho trạng thái vào checkpoint ở lần chạy đầu và không đổi được sau đó (mặc định 200, tức 200 kho trạng thái cho 50 trạm). `pipeline.py` kiểm tra giá trị này khi khởi động; muốn đổi phải xóa checkpoint Silver.
 
@@ -212,11 +212,11 @@ Bronze **không sửa giá trị và không loại trùng**: giữ đúng nhữn
 |---|---|---|---|
 | Câu hỏi trả lời | Hệ thống đã nhận được gì, khi nào? | Mực nước thật lúc này là bao nhiêu? Cảm biến nào đang hỏng? | Ngày mai mực nước bao nhiêu, có ngập không, có cần cảnh báo không? |
 | Dữ liệu | Bản tin cảm biến nguyên trạng (đã parse), kể cả bản trùng; bản tin lỗi tách riêng | Mỗi trạm mỗi ngày đúng 1 dòng: `level_raw`, `level_filtered`, `innovation`, `fault_flag`, `fault_reason` | Dự báo mực nước và xác suất ngập ngày t+1 (kịch bản A, B); cảnh báo (kịch bản B, vượt ngưỡng) |
-| Xử lý | Parse, kiểm tra schema, tách dead-letter | Kalman filter theo từng trạm (hàm mục 7), giữ trạng thái giữa các lô; loại trùng theo (`station_id`, `event_time`) (mục 3.5) | Lấy 7 ngày lịch sử, tính đặc trưng, chạy mô hình (module `ml/`, mục 7.1), so ngưỡng |
-| Lưu ở đâu | `data/lake/bronze/`, `bronze_deadletter/` (partition `ingest_date`) | `data/lake/silver/` (partition `basin`), bảng `sensor_readings` | `data/lake/gold/` (partition `basin`), bảng `predictions`, `flood_alerts`, topic `flood-alerts` |
+| Xử lý | Parse, kiểm tra schema, tách dead-letter | Kalman filter theo từng trạm (hàm mục 7), giữ trạng thái giữa các lô; loại trùng theo (`station_id`, `event_time`) (mục 3.5) | Lấy 6 ngày lịch sử từ `sensor_readings`, tính đặc trưng, chạy mô hình (module `ml/`, mục 7.1), so ngưỡng (mục 3.6) |
+| Lưu ở đâu | `data/lake/bronze/`, `bronze_deadletter/` (partition `ingest_date`) | `data/lake/silver/` (partition `basin`), bảng `sensor_readings` | `data/lake/gold/predictions/` (partition `basin`), `gold/alerts/`, bảng `predictions`, `flood_alerts`, topic `flood-alerts` |
 | Ý nghĩa nghiệp vụ | **Sổ nhật ký tiếp nhận**: bằng chứng dữ liệu đã đến; tra cứu thiết bị gửi sai; **tính lại** Silver/Gold khi đổi thuật toán mà không cần cảm biến gửi lại. Kafka không lưu lâu dài, Bronze giữ dữ liệu gốc | **Số liệu đáng tin**: mực nước đã loại nhiễu, lấp chỗ mất gói, đánh dấu cảm biến hỏng để giám sát và bảo trì; đầu vào chuẩn cho dự báo, dashboard và đánh giá Kalman | **Thông tin ra quyết định**: dự báo và cảnh báo sớm cho đơn vị phòng chống lũ; dashboard; dữ liệu để đánh giá mô hình và huấn luyện lại |
 | Người dùng | TV1 (vận hành, kiểm tra), xử lý lại | TV2 (đánh giá Kalman, dashboard), TV3 (huấn luyện lại), tầng Gold | Người vận hành, hệ thống nhận cảnh báo, dashboard (TV2) |
-| Trạng thái | ✅ Bước 8a | ✅ Bước 8b | Bước 8c |
+| Trạng thái | ✅ Bước 8a | ✅ Bước 8b | ✅ Bước 8c |
 
 **Nguyên tắc chung:** mỗi tầng chỉ dựa vào tầng ngay trước; mỗi tầng tính lại được từ tầng trước khi logic thay đổi; ghi vào PostgreSQL luôn idempotent (mục 8.4); ground truth (mục 5) nằm ngoài luồng xử lý, chỉ dùng để chấm điểm.
 
@@ -229,7 +229,7 @@ Bronze **không sửa giá trị và không loại trùng**: giữ đúng nhữn
 | Kalman | `groupBy("station_id").applyInPandasWithState(make_stateful_fn(...))` (mục 7). Trạng thái bộ lọc của 50 trạm nằm trong checkpoint: dừng/chạy lại vẫn lọc tiếp đúng chỗ |
 | Loại trùng | Ba lớp: ① hàm Kalman bỏ bản tin có `event_time` ≤ ngày cuối đã xử lý của trạm (bản tin phát lại đến ở lô sau); ② bỏ bản trùng (`station_id`, `event_time`) trong cùng lô; ③ khóa chính `sensor_readings` + `ON CONFLICT DO NOTHING` |
 | Gắn lưu vực | Join (broadcast) với bảng `stations` để lấy `basin`; bảng phải có đủ 50 trạm trước khi chạy (mục 8.4) |
-| Ghi | `foreachBatch`: (1) Parquet `data/lake/silver/`, phân vùng theo `basin`; (2) bảng `sensor_readings` bằng `psycopg2` (`execute_values`, mỗi partition một kết nối, chạy trên executor), `INSERT ... ON CONFLICT (station_id, event_time) DO NOTHING`; (3) 1 dòng `pipeline_metrics` với `stage = 'silver'` |
+| Ghi | `foreachBatch`: (1) Parquet `data/lake/silver/`, phân vùng theo `basin`; (2) bảng `sensor_readings` bằng `psycopg2` (`execute_values`, mỗi partition một kết nối, chạy trên executor), `INSERT ... ON CONFLICT (station_id, event_time) DO NOTHING`; (3) 1 dòng `pipeline_metrics` với `stage = 'silver'`; (4) gọi tầng Gold với chính lô vừa lọc (mục 3.6) |
 | Checkpoint | `data/lake/_checkpoints/silver_<topic>/` (file Bronze đã đọc + trạng thái Kalman). Xóa checkpoint thì Silver đọc lại toàn bộ Bronze và Kalman bắt đầu lại từ trạng thái ban đầu |
 | Cấu hình | `spark.sql.shuffle.partitions = 10` (mục 2.4); `spark.sql.session.timeZone = UTC` (hàm Kalman lấy tháng theo UTC) |
 | Chạy | Trong `streaming/pipeline.py` cùng Bronze; chạy riêng: `streaming/silver.py` (hàm `start_silver`) |
@@ -239,6 +239,27 @@ Bronze **không sửa giá trị và không loại trùng**: giữ đúng nhữn
 **Ánh xạ sang `sensor_readings`:** `level_raw` = `water_level_m`; `fault_reason` rỗng → `NULL`; không lưu `innovation_z` và các cột chỉ dùng cho dự báo (`soil_moisture_percent`, `rainfall_forecast_next`, `monsoon_season`); `ingested_at` do database điền.
 
 **Kết quả kiểm thử trên `sandbox`** (Producer 1 ngày/giây, 97 ngày × 50 trạm): đủ 4.850 dòng, `level_filtered` không null; phát lại 10 ngày (500 bản tin) thì Bronze ghi thêm, Silver bỏ qua toàn bộ, `sensor_readings` không đổi. Độ trễ trung bình tính từ `sent_at`: Bronze ~5,8 s, Silver ~22,7 s (Producer → PostgreSQL).
+
+### 3.6. Tầng Gold ✅ (TV1 + module `ml/` của TV3, `streaming/gold.py`)
+
+| Quy định | Nội dung |
+|---|---|
+| Vị trí | **Không** phải truy vấn streaming riêng: hàm `run(silver_df, batch_id)` (tạo bằng `make_gold_step`) được gọi trong `foreachBatch` của Silver, sau khi Silver ghi xong `sensor_readings`. Không có checkpoint hay trạng thái riêng (lịch sử nằm trong PostgreSQL), không chờ thêm một chu kỳ, không liệt kê thêm thư mục `silver/` |
+| Mô hình | `FloodPredictor(scenarios=("A", "B"))` nạp **một lần** khi khởi động pipeline (4 `PipelineModel` + ngưỡng trong `thresholds.yaml`); lỗi nạp mô hình làm pipeline dừng ngay từ đầu |
+| Lịch sử | JDBC từ `sensor_readings`: `event_time` từ (ngày sớm nhất của lô − 6 ngày) tới ngày muộn nhất của lô (dùng chỉ mục `idx_readings_event_time`), bỏ các dòng thuộc chính lô (`left_anti`), cột `station_id`, `event_time`, `rainfall_mm`, `level_filtered`. Đủ cho mọi đặc trưng cần lịch sử (`rain_lag_1/2`, `rain_sum_3d/7d`, `level_lag_1`); độ ẩm đất, dự báo mưa, mùa chỉ dùng ở ngày hiện tại nên lấy từ lô mới |
+| Điều kiện dự báo | Chỉ dòng **mới**, có đúng 6 dòng liền trước **và** dòng xa nhất cách đúng 6 ngày (đặc trưng của `ml/` đếm cửa sổ theo số dòng, thiếu một ngày sẽ tính sai). Kịch bản B bỏ dòng thiếu `rainfall_forecast_next` (ngày cuối chuỗi). 6 ngày đầu sau khi Producer bắt đầu không có dự báo |
+| Dự báo | `predictions` (A và B), `event_time` = ngày được dự báo (t+1); Parquet `gold/predictions/`, phân vùng theo `basin` |
+| Cảnh báo | **Chỉ kịch bản B** và `flood_prob` ≥ ngưỡng B: bảng `flood_alerts`, Parquet `gold/alerts/` (không phân vùng, ít dòng), topic cảnh báo (key = `station_id`, mục 4.1). `predict()` của `ml/` trả cảnh báo cả A và B, Gold tự lọc B |
+| Topic cảnh báo | `--alert-topic`; mặc định `flood-alerts` khi `--topic sensor-raw`, `sandbox` khi chạy thử (không gửi dữ liệu thử vào `flood-alerts`, mục 4) |
+| Chỉ số | 1 dòng `pipeline_metrics` với `stage = 'gold'`: `records` = số dòng dự báo (A + B); `latency_ms` tính từ `sent_at` tới lúc Gold ghi xong |
+| Idempotent | Ghi PostgreSQL bằng `ON CONFLICT DO NOTHING`; Gold chỉ chạy khi Silver có dòng mới, nên bản tin phát lại không sinh dự báo hay cảnh báo mới |
+| Chạy | Trong `streaming/pipeline.py` (mặc định bật; `--no-gold` để chỉ chạy Bronze + Silver) |
+
+**Cột của `gold/predictions/`:** `station_id`, `event_time` (t+1), `scenario`, `level_pred`, `flood_prob`, `basin` (cột phân vùng). **Cột của `gold/alerts/`:** `station_id`, `event_time`, `scenario` (luôn `B`), `flood_prob`, `threshold`.
+
+**Kết quả kiểm thử trên `sandbox`** (Producer 01/07 → 15/08/2022, 46 ngày, 1 ngày/giây): `sensor_readings` 2.300 dòng; `predictions` A 2.000 + B 2.000 (`event_time` 08/07 → 16/08); `flood_alerts` 186 dòng, chỉ kịch bản B (9,3% số dự báo B, sát tỷ lệ ngày ngập tháng 7–8 ~8%); phát lại 5 ngày: không thêm dòng nào ở Silver và Gold. Độ trễ trung bình tính từ `sent_at`: Bronze ~6 s, Silver ~26 s, Gold ~40 s. Một lô Silver + Gold mất ~20 s, dài hơn trigger 10 s: Spark tự gộp dữ liệu tồn thành lô lớn hơn (cảnh báo `falling behind`), không mất dữ liệu.
+
+**Lưu ý khi thử trên `sandbox`:** Gold gửi cảnh báo vào chính topic `sandbox` mà Bronze đang đọc; cảnh báo không đúng schema bản tin cảm biến nên vào dead-letter. Số dead-letter tăng thêm đúng bằng số cảnh báo (186). Khi chạy thật, cảnh báo đi vào `flood-alerts`, Bronze không đọc topic này.
 
 ---
 
@@ -315,11 +336,13 @@ Bronze **không sửa giá trị và không loại trùng**: giữ đúng nhữn
 | Cột | Kiểu | Null? |
 |---|---|---|
 | `message_id`, `station_id` | string | Không |
-| `event_time` | timestamp (UTC) | Không |
+| `event_time` | timestamp (UTC, micro giây) | Không |
 | `rainfall_mm`, `soil_moisture_percent` | double | Không |
 | `rainfall_forecast_next` | double | Có (ngày cuối mỗi trạm) |
 | `monsoon_season` | int | Không |
 | `water_level_m` | double | Có (`missing`, `dropout`) |
+
+*(v0.9)* `noise.py` ghi Parquet với `coerce_timestamps="us"`: `event_time` (cả trong `ground_truth.parquet`) ở độ chính xác **micro giây**, kiểu timestamp chuẩn của Spark, nên Spark đọc trực tiếp (`spark.read.parquet`); `common/spark_utils.read_noisy` vẫn dùng được. Giá trị không đổi so với bản ghi ở nano giây, nên vẫn là `v1`.
 
 Huấn luyện/đánh giá mô hình trên dữ liệu nhiễu: nối `readings` với `ground_truth` theo (`station_id`, `event_time`); đầu vào `water_level_m`, nhãn `level_true` và `flood_event_occurred`.
 
@@ -390,7 +413,7 @@ Mục tiêu: khoảng **8–12% bản tin bất thường**, và mỗi loại l�
 | Dự báo | `FloodPredictor(scenarios=("A", "B")).predict(df)` trả về (`predictions_df`, `alerts_df`); `event_time` đầu ra đã cộng 1 ngày (ngày t+1) |
 | Ghi kết quả | `write_predictions_to_pg`, `write_alerts_to_pg` (idempotent), `write_alerts_to_kafka` (topic `flood-alerts`, chỉ kịch bản B) |
 
-**Lịch sử cho đặc trưng trong luồng:** đặc trưng dùng tối đa 6 ngày trước (`rain_lag_2`, `rain_sum_7d`, `level_lag_1`). Mỗi micro-batch, tầng Gold đọc **7 ngày gần nhất** của các trạm trong lô từ bảng `sensor_readings`, gộp với dữ liệu mới, gọi `compute_gold_features`, rồi **chỉ dự báo cho các dòng mới**. Các ngày đầu chuỗi chưa đủ lịch sử thì không dự báo.
+**Lịch sử cho đặc trưng trong luồng:** đặc trưng dùng tối đa 6 ngày trước (`rain_lag_2`, `rain_sum_7d`, `level_lag_1`). Mỗi micro-batch, tầng Gold đọc **6 ngày trước** lô từ bảng `sensor_readings`, gộp với dữ liệu mới, gọi `compute_gold_features`, rồi **chỉ dự báo cho các dòng mới** có đủ lịch sử. Các ngày đầu chuỗi chưa đủ lịch sử thì không dự báo. Cài đặt: `streaming/gold.py` *(v0.9)*, chi tiết ở mục 3.6.
 
 **Kiểm thử chấp nhận:** mỗi khi `ml/artifacts/` thay đổi, TV1 chạy `docker exec spark-master /opt/spark/bin/spark-submit /opt/app/ml/test_inference_docker.py --send-sandbox` trên cụm; chạy được mới merge vào `main`.
 
@@ -406,8 +429,8 @@ Câu lệnh tạo bảng: `infra/postgres/init/01_schema.sql`, chạy tự độ
 |---|---|---|---|---|---|
 | `stations` | `station_id`, `station_name`, `basin`, `country`, `lat`, `lon` | `station_id` | — | TV1: `infra/postgres/init/03_seed_stations.sql`, sinh từ `stations_clean.csv` của TV2 | Dashboard, Spark (tầng Silver lấy `basin`) |
 | `sensor_readings` | `station_id`, `event_time`, `rainfall_mm`, `level_raw`, `level_filtered`, `innovation`, `fault_flag`, `fault_reason`, `sent_at`, `ingested_at` | (`station_id`, `event_time`) | `station_id` → `stations` | Tầng Silver `streaming/silver.py` (TV1 + hàm TV2, mục 3.5) | Dashboard; tầng Gold (lịch sử 7 ngày) |
-| `predictions` | `station_id`, `event_time`, `scenario`, `level_pred`, `flood_prob`, `created_at` | (`station_id`, `event_time`, `scenario`) | `station_id` → `stations` | Pipeline streaming tầng Gold (TV1, module `ml/` của TV3) | Dashboard |
-| `flood_alerts` | `station_id`, `event_time`, `scenario`, `flood_prob`, `threshold`, `created_at` | (`station_id`, `event_time`, `scenario`) | `station_id` → `stations` | Pipeline streaming tầng Gold (TV1, module `ml/` của TV3) | Dashboard |
+| `predictions` | `station_id`, `event_time`, `scenario`, `level_pred`, `flood_prob`, `created_at` | (`station_id`, `event_time`, `scenario`) | `station_id` → `stations` | Tầng Gold `streaming/gold.py` (TV1, module `ml/` của TV3, mục 3.6) | Dashboard |
+| `flood_alerts` | `station_id`, `event_time`, `scenario`, `flood_prob`, `threshold`, `created_at` | (`station_id`, `event_time`, `scenario`) | `station_id` → `stations` | Tầng Gold `streaming/gold.py` (TV1, module `ml/` của TV3, mục 3.6) | Dashboard |
 | `pipeline_metrics` | `id`, `batch_id`, `stage`, `records`, `throughput_rps`, `latency_ms`, `measured_at` | `id` (tự tăng) | — | TV1 | Báo cáo |
 
 Ghi chú về cột:
@@ -417,7 +440,7 @@ Ghi chú về cột:
 - `level_raw` = giá trị đo đã gắn nhiễu (`water_level_m` của bản tin), cho phép null.
 - `fault_reason` *(v0.8)*: lý do gắn cờ của bộ phát hiện (mục 7), `NULL` khi bình thường.
 - `sent_at` (từ bản tin) và `ingested_at` (database tự điền `now()`) dùng để tính độ trễ: `ingested_at − sent_at`.
-- `stage` trong `pipeline_metrics`: `bronze`, `silver` hoặc `gold`, để đo riêng từng tầng. `records`: số bản tin hợp lệ của lô; `throughput_rps` = `records` / thời gian xử lý lô (giây); `latency_ms`: độ trễ trung bình `ingested_at − sent_at` (từ lúc Producer gửi đến lúc tầng đó ghi xong). Với `silver`, mốc cuối là lúc tầng Silver ghi xong PostgreSQL, tức độ trễ đầu–cuối Producer → database. Lô đầu tiên sau khi job khởi động có độ trễ lớn nếu đọc bản tin tồn đọng.
+- `stage` trong `pipeline_metrics`: `bronze`, `silver` hoặc `gold`, để đo riêng từng tầng. `records`: số bản tin hợp lệ của lô; `throughput_rps` = `records` / thời gian xử lý lô (giây); `latency_ms`: độ trễ trung bình `ingested_at − sent_at` (từ lúc Producer gửi đến lúc tầng đó ghi xong). Với `silver`, mốc cuối là lúc tầng Silver ghi xong PostgreSQL, tức độ trễ đầu–cuối Producer → database. Với `gold` *(v0.9)*, `records` là số dòng dự báo (A + B) và mốc cuối là lúc Gold ghi xong dự báo, cảnh báo. Lô đầu tiên sau khi job khởi động có độ trễ lớn nếu đọc bản tin tồn đọng.
 
 ### 8.2. Ràng buộc dữ liệu
 
@@ -460,7 +483,8 @@ Ghi chú về cột:
 | `data/lake/bronze_deadletter/` | Bản tin vi phạm schema: chuỗi gốc + lý do (mục 3.3) | Parquet, partition theo `ingest_date` |
 | `data/lake/_<topic>/` | Kết quả chạy thử trên topic khác `sensor-raw` (ví dụ `_sandbox/bronze`); xóa sau khi thử | Parquet |
 | `data/lake/silver/` | Dữ liệu đã lọc Kalman + cờ lỗi, ghi bởi `streaming/silver.py` (mục 3.5) | Parquet, partition theo `basin` |
-| `data/lake/gold/` | Dự báo, cảnh báo | Parquet, partition theo `basin` |
+| `data/lake/gold/` | `predictions/`: dự báo A, B (partition theo `basin`); `alerts/`: cảnh báo kịch bản B (không phân vùng). Ghi bởi `streaming/gold.py` (mục 3.6) | Parquet |
+| `data/lake/_gold_smoke_test/` | *(v0.9)* Kết quả của `ml/test_inference_docker.py`; xóa được | Parquet |
 | `data/lake/_checkpoints/<tên-job>/` | Checkpoint của từng truy vấn Spark Streaming: `bronze_<topic>` (offset Kafka), `silver_<topic>` (file Bronze đã đọc + trạng thái Kalman) | Do Spark quản lý |
 | `data/eda/`, `data/reports/` | *(v0.8)* Bảng thống kê EDA, bảng điểm Kalman của TV2 | CSV, JSON |
 | `data/lake/silver_stream/`, `data/noisy/stream_input/` | *(v0.8)* Kết quả kiểm thử của `tv2_kalman_stream.py`; xóa được | Parquet |
@@ -469,7 +493,7 @@ Ghi chú về cột:
 | `common/schemas/` | Schema máy đọc được của các topic (`sensor_raw.v1.json`) | JSON Schema |
 | `common/noise_config.yaml`, `common/noise.py` | Tham số và module sinh nhiễu (chạy trong container Spark) | YAML, Python |
 | `producer/producer.py` | Producer phát lại dữ liệu nhiễu vào Kafka (chạy trên máy) | Python |
-| `streaming/pipeline.py`, `bronze.py`, `silver.py` | *(v0.8)* Pipeline streaming của TV1 (mục 2.4, 3.3, 3.5) | Python |
+| `streaming/pipeline.py`, `bronze.py`, `silver.py`, `gold.py` | *(v0.8, v0.9)* Pipeline streaming của TV1 (mục 2.4, 3.3, 3.5, 3.6) | Python |
 | `streaming/tv2_*.py` | Job của TV2: làm sạch dữ liệu, ước lượng tham số Kalman, Kalman dạng batch, mẫu streaming | Python |
 | `common/kalman.py`, `kalman_fit.py`, `kalman_params.json`, `spark_utils.py` | Hàm Kalman, ước lượng tham số, tham số 50 trạm, tiện ích Spark (TV2, mục 7) | Python, JSON |
 | `ml/artifacts/` | Mô hình đã huấn luyện và `thresholds.yaml` (đưa lên Git, `.gitattributes` đánh dấu `binary`) | Spark PipelineModel, YAML |
@@ -485,9 +509,9 @@ File trong `ml/artifacts/` phải giữ nguyên từng byte: Spark kiểm tra ch
 
 | # | Nội dung | Người quyết định | Hạn |
 |---|---|---|---|
-| 2 | ~~Tham số sinh lỗi (mục 6.1)~~ ✅ TV2 xác nhận dùng v1. Còn lại: `noise.py` ghi `event_time` ở nano giây, Spark 3.5 không đọc trực tiếp được; đề nghị ghi `to_parquet(..., coerce_timestamps="us", allow_truncated_timestamps=True)` (tạm thời đọc bằng `common/spark_utils.read_noisy`) | TV1 | Mốc 1 |
+| 2 | ~~Tham số sinh lỗi (mục 6.1); timestamp nano giây trong `noise.py`~~ ✅ v0.9: `noise.py` ghi micro giây (mục 5.1) | TV1 | — |
 | 4 | ~~Định dạng file `stations_clean.csv`; `03_seed_stations.sql`~~ ✅ v0.8: đã có `infra/postgres/init/03_seed_stations.sql` (mục 8.4) | TV1 | — |
-| 8 | Tầng Gold: lịch sử 7 ngày đọc từ `sensor_readings` (chỉ có mưa, mực nước) hay từ `silver/` (đủ cột); xác định các cột mà `compute_gold_features` cần ở những ngày lịch sử | TV1 + TV3 | Bước 8c |
+| 8 | ~~Tầng Gold: nguồn lịch sử và các cột cần~~ ✅ v0.9: đọc từ `sensor_readings`, chỉ cần mưa và `level_filtered` (mục 3.6) | TV1 + TV3 | — |
 
 ---
 
@@ -504,3 +528,4 @@ File trong `ml/artifacts/` phải giữ nguyên từng byte: Spark kiểm tra ch
 | v0.6 | 07/12/2026 | TV2 | Mục 6.1: xác nhận noise v1; mục 7: chốt cài đặt hàm Kalman, thêm cột `fault_reason`, liệt kê trạng thái streaming và file tham số `common/kalman_params.json`; mục 9: chốt định dạng `stations_clean.csv`, thêm `data/lake/clean/`, `data/lake/silver_batch/`; mục 10: đóng #2 (còn việc ghi timestamp micro giây), cập nhật #4 |
 | v0.7 | 08/12/2026 | TV1 | Thêm mục 3.4: luồng xử lý của tầng Bronze, bảng so sánh ba tầng Bronze/Silver/Gold (dữ liệu, xử lý, nơi lưu, ý nghĩa nghiệp vụ, người dùng) và nguyên tắc chung |
 | v0.8 | 09/12/2026 | TV1 | Pipeline Bronze + Silver chạy trong một ứng dụng `streaming/pipeline.py`, bắt buộc `spark.sql.shuffle.partitions = 10`, checkpoint Silver giữ nguyên sau `docker compose down` (mục 2.4); Bronze mỗi lô 1 file, hằng số `BRONZE_DDL` (mục 3.3); khôi phục mục 3.4 (bị mất khi gộp hai bản v0.6 của TV1 và TV2), Silver ✅; thêm mục 3.5 (tầng Silver: nguồn, Kalman có trạng thái, loại trùng ba lớp, ghi Parquet/PostgreSQL, kết quả kiểm thử); mục 7: nơi nhúng hàm Kalman; mục 8.1: cột `fault_reason`, bảng `stations` nạp bằng `03_seed_stations.sql`; mục 8.4: nạp `stations`, thêm cột trên database đã có; mục 9: thêm file và thư mục mới; mục 10: đóng #4, thêm #8; lịch sử: bổ sung dòng v0.6 của TV2 |
+| v0.9 | 10/12/2026 | TV1 | Pipeline gồm Gold, tham số `--alert-topic`, `--no-gold`, `--trigger` (mục 2.4); mục 3.4: Gold ✅; mục 3.5: Silver gọi Gold; thêm mục 3.6 (tầng Gold: chạy trong lô Silver, lịch sử từ `sensor_readings`, điều kiện đủ lịch sử, cảnh báo chỉ kịch bản B, topic cảnh báo khi thử, chỉ số, kết quả kiểm thử); mục 5.1: `event_time` ghi ở micro giây; mục 7.1: lịch sử 6 ngày, nơi cài đặt; mục 8.1: bên ghi `predictions`, `flood_alerts`, chỉ số `gold`; mục 9: `gold/predictions/`, `gold/alerts/`, `gold.py`, `_gold_smoke_test/`; mục 10: đóng #2, #8 |
