@@ -5,6 +5,8 @@ Bài tập lớn môn **Big Data**. Hệ thống giả lập luồng dữ liệu
 > Tài liệu quy định dữ liệu trao đổi giữa các thành phần: **[CONTRACT.md](CONTRACT.md)**. Đọc file này trước khi viết code.
 >
 > Phần TV2 (làm sạch + EDA, Kalman filter + phát hiện cảm biến hỏng): **[docs/tv2_huong_dan.md](docs/tv2_huong_dan.md)**, số liệu báo cáo: **[docs/tv2_bao_cao_kalman.md](docs/tv2_bao_cao_kalman.md)**.
+>
+> Quy trình thực hiện đề tài từ đầu đến cuối (chuẩn bị, chạy, theo dõi, đối soát, đánh giá, lưu kết quả): **mục 7.6**. Tra cứu script và hàm của từng thành viên: **mục 7.7**.
 
 ---
 
@@ -132,7 +134,7 @@ bigdata-floodPrediction/
 │       ├── datasources/          # postgres.yaml: kết nối FloodDB
 │       └── dashboards/
 │           ├── provider.yaml     # nơi Grafana tìm file dashboard
-│           └── json/             # các dashboard (.json) xuất từ Grafana
+│           └── json/             # dashboard xuất từ Grafana: 01_flood_monitoring.json, 02_pipeline_health.json (TV2)
 ├── common/                   # code dùng chung                       (TV1, TV2)
 │   ├── noise_config.yaml     # tham số sinh nhiễu (phiên bản, seed, tỷ lệ lỗi)
 │   ├── noise.py              # module sinh dữ liệu nhiễu + ground truth
@@ -238,6 +240,8 @@ bigdata-floodPrediction/
 | Trạng thái | Bộ nhớ mang từ lô này sang lô sau, riêng cho từng trạm: `x`, `P` của Kalman, ngày cuối đã lọc (`last_event_ms`, chống trùng), các bộ đếm của bộ phát hiện lỗi (`flat_run`, `null_run`, `ewma`, `bias_m`…). Spark lưu trong **state store** ở checkpoint Silver. Thiếu trạng thái thì mỗi lô bắt đầu lại từ đầu: lọc sai ngày đầu lô, không bao giờ phát hiện được drift (cần ~3 tuần) |
 | Gold trong lô Silver | Gold không cần Spark giữ trạng thái: lịch sử 6 ngày đã nằm trong `sensor_readings`, mô hình có tham số cố định. Vì vậy Gold là một hàm gọi trong `foreachBatch` của Silver, không phải truy vấn thứ ba (không chờ thêm chu kỳ, không liệt kê thêm file) |
 | Lịch sử cho đặc trưng | Mỗi lô chỉ chứa vài ngày mới nhất; các ngày trước nằm ở lô cũ. Gold đọc lại từ `sensor_readings` theo **khoảng `event_time`** (ngày sớm nhất của lô − 6 ngày → ngày muộn nhất), vì mỗi lô thường có đủ 50 trạm nên lọc theo trạm không thu hẹp được. Chỉ dự báo dòng mới có đủ 6 ngày liền trước |
+| Bài toán và kịch bản | **Hai bài toán** (dự báo *cái gì*): hồi quy → `level_pred` (mực nước ngày t+1); phân loại → `flood_prob` (xác suất ngập ngày t+1). **Hai kịch bản** (mô hình được biết *thông tin gì*): A chỉ có dữ liệu đến ngày t; B có thêm `rainfall_forecast_next` (mưa ngày t+1). Ghép lại thành **4 mô hình** trong `ml/artifacts/models/`. Ngập trong dữ liệu gần như do mưa lớn cùng ngày quyết định, nên A chỉ học được mùa (xác suất cao cả mùa lũ, không bắt được đỉnh lũ), còn B chỉ ra đúng từng ngày ngập. Cảnh báo chỉ lấy từ B; A dùng để đối chứng. Kết quả của B là **cận trên** vì dự báo mưa trong dữ liệu là hoàn hảo |
+| Giá trị thật và giá trị dự báo | **Thật** (đo): `rainfall_mm`, `level_raw` (đã gắn nhiễu), `level_filtered` (sau Kalman) trong `sensor_readings`. **Dự báo** (mô hình): `level_pred`, `flood_prob` trong `predictions`, `event_time` = ngày được dự báo, tính từ dữ liệu của ngày trước đó. Dashboard ghép hai loại theo `event_time`: tại ngày X là mưa thật của X cạnh xác suất ngập của X đã dự báo từ ngày X − 1 |
 
 **Ý nghĩa nghiệp vụ của từng tầng:**
 
@@ -577,6 +581,21 @@ ORDER BY event_time;
 - Phát hiện lỗi: so `fault_flag` với `fault_type` (Precision/Recall **theo từng loại lỗi**) và theo `fault_id` (bắt được bao nhiêu **đợt** lỗi).
 - Tham số Kalman (R, Q, ngưỡng) ước lượng từ dữ liệu train; **không** điền thẳng các giá trị trong `noise_config.yaml` vào bộ lọc, vì ngoài thực tế không ai biết trước đặc tính nhiễu.
 
+**Hai dashboard có sẵn** (TV2, nạp tự động qua provisioning vào thư mục **Flood Prediction**, đọc PostgreSQL bằng datasource `FloodDB` / user `grafana_reader`). Sau khi pull: `docker compose restart grafana`, mở http://localhost:3000 → **Dashboards → Flood Prediction**.
+
+| Dashboard | Khoảng thời gian | Nội dung |
+|---|---|---|
+| `01_flood_monitoring.json`: **Flood Monitoring & Early Warning** | Mặc định 01/06 → 31/12/2024 (UTC), lọc theo **`event_time`** (ngày trong dữ liệu) | Biến lọc `$basin` (lưu vực), `$station_id` (trạm theo lưu vực), `$scenario` (`B` / `A`). 4 chỉ số: số trạm, số cảnh báo, số bản ghi cảm biến lỗi (`fault_flag = 1`), xác suất ngập cao nhất của trạm đang chọn. Bản đồ 50 trạm (màu theo xác suất ngập tối đa); bảng cảnh báo ngập sớm (`flood_alerts`); mực nước thô (`level_raw`) / đã lọc Kalman (`level_filtered`) / dự báo ML (`level_pred`); lượng mưa và xác suất ngập; innovation Kalman và điểm phát hiện lỗi; nhật ký cảm biến bất thường kèm `fault_reason` |
+| `02_pipeline_health.json`: **Streaming Pipeline Health & Metrics** | `Last 1 hour`, tự làm mới 5 giây, lọc theo **giờ thật** (`measured_at`, `ingested_at`) | 4 chỉ số: tổng bản ghi `sensor_readings`, `predictions`, `flood_alerts`, độ trễ đầu–cuối trung bình (`ingested_at − sent_at`). Thông lượng (`throughput_rps`) và độ trễ (`latency_ms`) theo tầng `bronze` / `silver` / `gold`; bảng 50 micro-batch gần nhất của `pipeline_metrics` |
+
+**Lưu ý khi đọc dashboard:**
+
+- Dashboard 01 lọc theo ngày trong dữ liệu (2022–2024), không theo giờ thật. Khi pipeline đang chạy dở, cửa sổ mặc định (06–12/2024) có thể chưa có dữ liệu: chọn **2022-01-01 → 2025-01-01** để thấy mọi thứ đã xử lý.
+- `$scenario = A` thì ô và bảng cảnh báo luôn là 0: `flood_alerts` chỉ chứa kịch bản B (CONTRACT mục 4.1). Các panel mực nước và xác suất vẫn hiện dự báo của A để so sánh.
+- "Xác suất ngập cao nhất" là giá trị `flood_prob` lớn nhất của trạm trong khoảng thời gian: mức mô hình tin sẽ ngập, **không** phải tỷ lệ đoán đúng. Độ chính xác (Precision/Recall) tính bằng script ở mục 7.6, bước E.
+- Bản đồ đếm `alert_days` theo `flood_prob >= 0.9` (viết cứng), có thể lệch nhẹ so với ngưỡng thật trong `thresholds.yaml`; số cảnh báo chính thức là bảng `flood_alerts`.
+- Ở dashboard 02, `latency_ms` là độ trễ **từ lúc Producer gửi** tới lúc tầng đó ghi xong (đầu–cuối), không phải thời gian xử lý của riêng lô.
+
 ### 7.3. Cho người làm mô hình (TV3) và kiểm thử module `ml/`
 
 **Nguyên tắc:** huấn luyện **offline** trên máy cá nhân, dự báo **online** trên cụm ([CONTRACT.md](CONTRACT.md) mục 2.4, 7.1).
@@ -585,7 +604,7 @@ ORDER BY event_time;
 |---|---|---|
 | Huấn luyện, chọn ngưỡng | Máy cá nhân Linux/WSL, `pyspark==3.5.3`, Java 17, RAM ≥ 4 GB | `python -m ml.train_models --source raw --forecast-noise 0.0 --save-models` (chạy từ thư mục gốc dự án) |
 | Baseline (nhẹ) | Cụm Docker | `docker exec -w /opt/app -e PYTHONPATH=/opt/app spark-master /opt/spark/bin/spark-submit ml/run_stage1_baselines.py` |
-| Kiểm thử chấp nhận mô hình | Cụm Docker | `docker exec spark-master /opt/spark/bin/spark-submit /opt/app/ml/test_inference_docker.py --send-sandbox` |
+| Kiểm thử chấp nhận mô hình | Cụm Docker | `docker exec spark-master /opt/spark/bin/spark-submit /opt/app/ml/test_inference_docker.py --send-sandbox` (thêm `--write-pg` để thử ghi PostgreSQL; ghi vào bảng thật nên phải dọn sau, mục 7.5) |
 
 - **Không** chạy `train_models.py` trên cụm: Random Forest (`maxBins=256`) cần nhiều RAM hơn container cho phép, job sẽ dừng vì `OutOfMemoryError`.
 - **Không** chạy script `ml/` bằng Python của venv trên Windows: venv chỉ có thư viện cho Producer.
@@ -688,6 +707,223 @@ $sql = "-- 50 tram tu data/raw/stations_clean.csv (TV2). Sinh lai khi file CSV t
 
 - Dấu `'` trong tên được nhân đôi để câu SQL không vỡ; `ON CONFLICT ... DO UPDATE` cho phép nạp lại nhiều lần.
 - Ghi UTF-8 **không BOM**: ký tự BOM ở đầu file làm `psql` báo lỗi cú pháp.
+
+### 7.6. Quy trình thực hiện đề tài từ đầu đến cuối
+
+Toàn bộ đề tài đi qua các giai đoạn dưới đây; mỗi giai đoạn dùng sản phẩm của giai đoạn trước. Lệnh `pg` là hàm tắt ở mục 9 (*PostgreSQL*); cách gọi chi tiết từng script ở mục 7.7.
+
+| # | Giai đoạn | Người | Sản phẩm | Dùng ở |
+|---|---|---|---|---|
+| 1 | Hạ tầng | TV1 | `docker-compose.yml`, image Spark, PostgreSQL (5 bảng), Grafana, 3 topic Kafka | Mọi giai đoạn |
+| 2 | Làm sạch + EDA | TV2 | `data/lake/clean/`, `data/raw/stations_clean.csv`, `data/eda/`, notebook EDA | 3 (bảng `stations`), báo cáo |
+| 3 | Giả lập cảm biến IoT | TV1 | `data/noisy/v1/readings.parquet` + `ground_truth.parquet`, Producer | 4, 5, 6 |
+| 4 | Kalman + phát hiện cảm biến hỏng | TV2 | `common/kalman.py`, `common/kalman_params.json` (chỉ train), `data/lake/silver_batch/`, bảng điểm | 5, 6 (tầng Silver) |
+| 5 | Mô hình dự báo | TV3 | `ml/artifacts/`: 4 mô hình (hồi quy, phân loại × kịch bản A, B) + `thresholds.yaml` | 6 (tầng Gold) |
+| 6 | Streaming + cảnh báo sớm | TV1 | `streaming/pipeline.py`: Bronze → Silver → Gold, bảng kết quả, topic `flood-alerts` | 7, 8 |
+| 7 | Trực quan hóa | TV2 | Dashboard 01, 02 (mục 7.2) | 8 |
+| 8 | Chạy toàn bộ, đánh giá, báo cáo | Cả nhóm | Số liệu đối soát, hiệu năng, độ chính xác; bản sao lưu; hình chụp | Báo cáo, demo |
+
+```
+A. Chuẩn bị ──► B. Chạy luồng ──► C. Theo dõi ──► D. Đối soát ──► E. Đánh giá ──► F. Lưu kết quả
+   (một lần)       pipeline +        Spark UI,       số dòng,         Silver, Gold     sao lưu, hình,
+                   Producer          Kafka UI,       hiệu năng        so ground truth  tag phiên bản
+                                     dashboard                                          (G. chạy lại)
+```
+
+**A. Chuẩn bị (một lần trên mỗi máy)**
+
+| # | Việc | Lệnh / tham chiếu | Kết quả đúng |
+|---|---|---|---|
+| A1 | Cài đặt, `.env`, venv, build và khởi động hạ tầng | Mục 6.2, 6.4 | `docker compose ps -a` đúng bảng ở mục 6.4 |
+| A2 | Đặt `station_daily_data_full.csv` vào `data/raw/`, sinh dữ liệu nhiễu (TV1) | `docker exec spark-master python3 /opt/app/common/noise.py` | ~11,7% ngày bất thường; `event_time` kiểu `timestamp[us, tz=UTC]` (lệnh kiểm tra ở mục 9) |
+| A3 | Làm sạch dữ liệu, sinh `stations_clean.csv` (TV2) | `docker exec spark-master /opt/spark/bin/spark-submit /opt/app/streaming/tv2_clean_dataset.py` | 456.600 dòng, 50 trạm |
+| A4 | Nạp bảng `stations` (database mới thì tự chạy) | Mục 7.5, *Điều kiện trước khi chạy* | `"SELECT count(*) FROM stations;" \| pg` = 50 |
+| A5 | (Tùy chọn) Kalman dạng batch, bảng điểm cho báo cáo (TV2) | `docker exec spark-master /opt/spark/bin/spark-submit /opt/app/streaming/tv2_kalman_batch.py` | Test: RMSE 1,835 → 0,422 m; P/R 0,873 / 0,760 |
+| A6 | Kiểm thử chấp nhận mô hình (TV3) | Mục 7.3 | Chạy hết không lỗi; dọn nếu dùng `--write-pg` |
+| A7 | Nạp dashboard (TV2) | `docker compose restart grafana` | Thư mục **Flood Prediction** có dashboard 01, 02 |
+
+**B. Chạy luồng trên `sensor-raw`** (muốn thử thì thêm `--topic sandbox` cho cả hai lệnh). Nếu đã từng chạy, làm bước G trước để bắt đầu từ trạng thái sạch.
+
+1. Kiểm tra http://localhost:8080 không còn ứng dụng nào đang chạy.
+2. **Terminal 1**: khởi động pipeline, đợi tới khi thấy `[gold] đã nạp mô hình`, `Bronze đang chạy` và `[silver] ...`:
+
+   ```powershell
+   docker exec -it -w /opt/app -e PYTHONPATH=/opt/app spark-master /opt/spark/bin/spark-submit --conf spark.sql.shuffle.partitions=10 streaming/pipeline.py
+   ```
+
+3. **Terminal 2** (venv): phát dữ liệu 25/12/2021 → 31/12/2024 (55.150 bản tin, ~18,5 phút):
+
+   ```powershell
+   python producer\producer.py
+   ```
+
+4. Producer báo `Kết thúc: xác nhận 55150 | lỗi gửi 0 | ...`; chờ tới khi terminal 1 không còn lô mới (vài chu kỳ), rồi `Ctrl+C` ở terminal 1.
+
+**C. Theo dõi trong khi chạy**
+
+| Ở đâu | Xem gì |
+|---|---|
+| Terminal 1 | Mỗi lô `[bronze]` → `[silver]` → `[gold]`; 6 ngày đầu Gold báo `chưa đủ lịch sử`; cảnh báo `falling behind` là bình thường |
+| http://localhost:4040, tab **Structured Streaming** | Hai truy vấn `bronze_sensor-raw`, `silver_sensor-raw`: tốc độ vào và xử lý, thời lượng lô |
+| http://localhost:8085 (Kafka UI) | Số bản tin `sensor-raw` tăng dần; `flood-alerts` có cảnh báo trong các mùa lũ (tháng 7–10) |
+| Dashboard 02 | Thông lượng, độ trễ ba tầng; tổng số bản ghi tăng theo thời gian thực |
+| Dashboard 01 | Chọn **2022-01-01 → 2025-01-01**, kịch bản **B**, một trạm có cảnh báo (tìm bằng `"SELECT station_id, count(*) FROM flood_alerts GROUP BY 1 ORDER BY 2 DESC LIMIT 5;" \| pg`); đổi sang **A** để thấy khác biệt giữa hai kịch bản (mục 5.4) |
+
+**D. Đối soát sau khi chạy**
+
+```powershell
+"SELECT count(*) AS dong, min(event_time), max(event_time), sum(fault_flag) AS co_loi, count(*) FILTER (WHERE level_filtered IS NULL) AS null_loc FROM sensor_readings;" | pg
+"SELECT scenario, count(*), min(event_time), max(event_time) FROM predictions GROUP BY scenario ORDER BY 1;" | pg
+"SELECT scenario, count(*) FROM flood_alerts GROUP BY scenario;" | pg
+"SELECT stage, count(*) AS so_lo, sum(records) AS ban_ghi, round(avg(latency_ms)) AS tre_tb_ms, round(avg(throughput_rps)) AS rps_tb FROM pipeline_metrics WHERE batch_id > 0 AND records > 0 GROUP BY stage ORDER BY 1;" | pg
+docker exec kafka /opt/kafka/bin/kafka-get-offsets.sh --bootstrap-server kafka:9092 --topic flood-alerts
+```
+
+Kết quả lần chạy toàn bộ ngày 10/12/2026 (chạy một lần, không gián đoạn; dùng để so sánh khi chạy lại):
+
+| Kiểm tra | Kết quả | Giải thích |
+|---|---|---|
+| `sensor_readings` | **55.150** dòng, 25/12/2021 → 31/12/2024, `null_loc` = 0 | 50 trạm × 1.103 ngày; ngày mất số liệu đều được Kalman điền giá trị |
+| Cờ lỗi cảm biến | **4.122** dòng (7,5%) | Đúng bằng tỷ lệ gắn cờ 0,075 của Kalman dạng batch (TV2) |
+| `predictions` | A **54.850** (01/01/2022 → 01/01/2025); B **54.800** (01/01/2022 → 31/12/2024) | 6 ngày làm nóng đầu tiên không dự báo; B bỏ ngày cuối chuỗi vì không có `rainfall_forecast_next` |
+| `flood_alerts` | **1.139**, chỉ kịch bản B | 2,08% số dự báo B, tỷ lệ ngày ngập thật 2,36% (mục E) |
+| Topic `flood-alerts` | offset **1.139** | Bằng `flood_alerts`: không có cảnh báo gửi trùng |
+| `pipeline_metrics` (lô > 0) | Bronze 112 lô, 55.150 bản tin; Silver 65 lô, 55.000 dòng; Gold 65 lô, 109.650 dòng dự báo | Silver thiếu 150 dòng vì lô 0 (3 ngày đầu) bị loại khỏi truy vấn; Silver/Gold ít lô hơn Bronze vì Spark gộp lô khi một lô dài hơn trigger |
+
+| Tầng | Độ trễ trung bình từ `sent_at` | Tốc độ xử lý trung bình |
+|---|---|---|
+| Bronze | 6,3 s | 107 bản tin/s |
+| Silver | 26,0 s | 137 dòng/s |
+| Gold | 35,6 s | 182 dòng dự báo/s (A + B) |
+
+Dữ liệu đến với tốc độ 50 bản tin/s (1 ngày/giây × 50 trạm); mọi tầng xử lý nhanh hơn tốc độ đến nên hệ thống theo kịp.
+
+**E. Đánh giá so với ground truth** (chạy trong container `spark-master`; đọc kết quả từ PostgreSQL, nhãn từ `ground_truth.parquet`; chỉ tính 2022–2024)
+
+```powershell
+@'
+import os, numpy as np, pandas as pd, psycopg2
+gt = pd.read_parquet("/opt/app/data/noisy/v1/ground_truth.parquet",
+                     columns=["station_id", "event_time", "level_true", "level_noisy", "fault_type", "flood_event_occurred"])
+conn = psycopg2.connect(host="postgres", dbname=os.environ["POSTGRES_DB"],
+                        user=os.environ["POSTGRES_USER"], password=os.environ["POSTGRES_PASSWORD"])
+sr = pd.read_sql("SELECT station_id, event_time, level_filtered, fault_flag FROM sensor_readings", conn)
+pr = pd.read_sql("SELECT station_id, event_time FROM predictions WHERE scenario = 'B'", conn)
+al = pd.read_sql("SELECT station_id, event_time FROM flood_alerts", conn)
+conn.close()
+for d in (gt, sr, pr, al):
+    d["day"] = pd.to_datetime(d["event_time"], utc=True).dt.strftime("%Y-%m-%d")
+k = ["station_id", "day"]
+rmse = lambda a, b: float(np.sqrt(np.mean((a - b) ** 2)))
+
+s = sr.merge(gt, on=k)
+s = s[s.day >= "2022-01-01"]
+m = s.level_noisy.notna()
+print("SILVER 2022-2024:", len(s), "dong")
+print(f"  RMSE: tho {rmse(s.level_noisy[m], s.level_true[m]):.3f} m | sau Kalman (ngay co so do) {rmse(s.level_filtered[m], s.level_true[m]):.3f} m | moi ngay {rmse(s.level_filtered, s.level_true):.3f} m")
+pos = s.fault_type.isin(["spike", "stuck", "drift", "dropout"]); f = s.fault_flag == 1
+tp, fp, fn = int((pos & f).sum()), int((~pos & f).sum()), int((pos & ~f).sum())
+print(f"  Bat loi cam bien: Precision {tp / (tp + fp):.3f} | Recall {tp / (tp + fn):.3f}")
+
+al["alert"] = 1
+g = pr.merge(gt, on=k).merge(al[k + ["alert"]], on=k, how="left").fillna({"alert": 0})
+a = g.alert == 1; y = g.flood_event_occurred == 1
+tp, fp, fn = int((a & y).sum()), int((a & ~y).sum()), int((~a & y).sum())
+print("GOLD kich ban B:", len(g), "ngay du bao |", int(y.sum()), "ngay ngap that |", int(a.sum()), "canh bao")
+print(f"  Canh bao: Precision {tp / (tp + fp):.3f} | Recall {tp / (tp + fn):.3f}")
+'@ | docker exec -i spark-master python3 -
+```
+
+| Dòng in ra | Ý nghĩa | So với |
+|---|---|---|
+| RMSE thô / sau Kalman | Sai số mực nước trước và sau lọc trên tập test, tính trên dữ liệu **streaming** | Kalman batch của TV2: 1,835 → 0,422 m (ngày có số đo), 0,498 m (mọi ngày). Lệch nhỏ vì luồng bắt đầu "lạnh" từ 25/12/2021 |
+| Bắt lỗi cảm biến | Precision/Recall của `fault_flag` so với `fault_type` (spike, stuck, drift, dropout) | TV2: 0,873 / 0,760 |
+| Cảnh báo | Precision/Recall của `flood_alerts` so với `flood_event_occurred` của ngày được dự báo | Kết quả offline của TV3 (ngưỡng chọn để Recall ≥ 0,90). Mô hình được huấn luyện với mực nước thật, trong luồng nhận `level_filtered` (CONTRACT mục 10, #10) |
+
+Dòng `UserWarning ... SQLAlchemy` của pandas không ảnh hưởng kết quả.
+
+**F. Lưu kết quả** (trước mọi lần dọn tiếp theo)
+
+```powershell
+# Sao lưu dữ liệu 4 bảng kết quả (UTF-8, không qua chuyển hướng của PowerShell)
+docker exec postgres sh -c 'pg_dump -U $POSTGRES_USER -d $POSTGRES_DB --data-only -t sensor_readings -t predictions -t flood_alerts -t pipeline_metrics -f /tmp/final_run.sql'
+docker cp postgres:/tmp/final_run.sql .\final_run.sql
+```
+
+- Chụp màn hình: dashboard 01 (06–12/2024, kịch bản B và A, một trạm có cảnh báo), dashboard 02, tab Structured Streaming, log `[bronze]`/`[silver]`/`[gold]`, kết quả bước D và E.
+- Gắn tag phiên bản sau khi merge mọi PR: `git tag v1.0; git push origin v1.0`.
+- **Không commit** file sao lưu (mục 12).
+
+**G. Chạy lại từ đầu hoặc khôi phục kết quả**
+
+Chạy lại từ đầu (xóa kết quả lần trước; bảng `stations` và dữ liệu nhiễu giữ nguyên):
+
+```powershell
+docker exec spark-master rm -rf /opt/app/data/lake/bronze /opt/app/data/lake/bronze_deadletter /opt/app/data/lake/silver /opt/app/data/lake/gold /opt/app/data/lake/_checkpoints/bronze_sensor-raw /opt/app/data/lake/_checkpoints/silver_sensor-raw
+"TRUNCATE flood_alerts, predictions, sensor_readings, pipeline_metrics RESTART IDENTITY;" | pg
+docker compose down
+docker compose up -d
+docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list
+```
+
+- `docker compose down` + `up -d` làm rỗng mọi topic Kafka; PostgreSQL, Grafana giữ nguyên.
+- Phải xóa **cả hai** checkpoint: `bronze_*` vì Kafka đếm offset lại từ 0; `silver_*` vì trạng thái Kalman thuộc lần chạy cũ.
+- Chờ `kafka` healthy và `--list` có đủ 3 topic rồi làm lại bước B.
+
+Khôi phục kết quả đã sao lưu (để demo dashboard mà không chạy lại ~20 phút):
+
+```powershell
+"TRUNCATE flood_alerts, predictions, sensor_readings, pipeline_metrics RESTART IDENTITY;" | pg
+docker cp .\final_run.sql postgres:/tmp/final_run.sql
+docker exec postgres sh -c 'psql -U $POSTGRES_USER -d $POSTGRES_DB -f /tmp/final_run.sql'
+```
+
+### 7.7. Tra cứu script và hàm theo thành viên
+
+Mọi lệnh `spark-submit` chạy từ PowerShell trên máy, job chạy trong container (CONTRACT mục 2.4). Script import package `streaming`, `common`, `ml` thì thêm `-w /opt/app -e PYTHONPATH=/opt/app`.
+
+#### TV1: hạ tầng, dữ liệu cảm biến, pipeline streaming
+
+| Thành phần | Chức năng | Cách chạy / gọi | Đầu vào → đầu ra |
+|---|---|---|---|
+| `docker-compose.yml`, `infra/` | Hạ tầng Kafka, Spark, PostgreSQL, Grafana; script khởi tạo database | Mục 6 | — |
+| `common/noise.py` | Sinh dữ liệu cảm biến nhiễu + ground truth (seed 42) | `docker exec spark-master python3 /opt/app/common/noise.py [--config <yaml>] [--station ASIA_0001]` (`--station`: xem thử một trạm, không ghi file) | CSV gốc + `common/noise_config.yaml` → `data/noisy/v1/readings.parquet`, `ground_truth.parquet` |
+| `infra/postgres/init/03_seed_stations.sql` | Nạp 50 trạm | Sinh lại và nạp: mục 7.5 | `data/raw/stations_clean.csv` → bảng `stations` |
+| `producer/producer.py` | Phát bản tin nhiễu vào Kafka, kiểm tra JSON Schema | `python producer\producer.py [--topic sandbox] [--start YYYY-MM-DD] [--end YYYY-MM-DD] [--days-per-sec N] [--bootstrap localhost:9094]` | `readings.parquet` → topic (mặc định `sensor-raw`, 25/12/2021 → 31/12/2024, 1 ngày/giây) |
+| `streaming/pipeline.py` | Chạy Bronze + Silver + Gold trong một ứng dụng | `... spark-submit --conf spark.sql.shuffle.partitions=10 streaming/pipeline.py [--topic sandbox] [--alert-topic <topic>] [--no-gold] [--trigger "20 seconds"]` | Topic Kafka → Parquet, PostgreSQL, topic cảnh báo |
+| `streaming/bronze.py` | Tầng Bronze; chạy riêng hoặc gọi `start_bronze(spark, topic, trigger)` | `... spark-submit /opt/app/streaming/bronze.py [--topic sandbox] [--trigger "10 seconds"]` | Kafka → `bronze/`, `bronze_deadletter/`, `pipeline_metrics` |
+| `streaming/silver.py` | Tầng Silver; chạy riêng hoặc gọi `start_silver(spark, topic, trigger, available_now, gold)` | `... spark-submit --conf spark.sql.shuffle.partitions=10 streaming/silver.py [--topic sandbox] [--available-now]` | `bronze/` → `silver/`, `sensor_readings`, `pipeline_metrics` |
+| `streaming/gold.py` | Tầng Gold; `make_gold_step(spark, topic, alert_topic)` trả hàm `run(silver_df, batch_id)` để Silver gọi | Không chạy riêng; dùng qua `pipeline.py` | Lô Silver + lịch sử `sensor_readings` → `predictions`, `flood_alerts`, `gold/`, topic cảnh báo |
+| Hằng số `BRONZE_DDL` (`bronze.py`) | Schema Parquet của Bronze, Silver dùng để đọc luồng | Đổi cột Bronze thì sửa cùng lúc | — |
+
+#### TV2: làm sạch, EDA, Kalman filter và phát hiện cảm biến hỏng
+
+Chi tiết: [docs/tv2_huong_dan.md](docs/tv2_huong_dan.md); số liệu: [docs/tv2_bao_cao_kalman.md](docs/tv2_bao_cao_kalman.md).
+
+| Thành phần | Chức năng | Cách chạy / gọi | Đầu vào → đầu ra |
+|---|---|---|---|
+| `streaming/tv2_clean_dataset.py` | Làm sạch CSV, sửa tọa độ/quốc gia, kiểm tra chất lượng, bảng EDA | `docker exec spark-master /opt/spark/bin/spark-submit /opt/app/streaming/tv2_clean_dataset.py` | CSV gốc → `data/lake/clean/station_daily/`, `data/raw/stations_clean.csv`, `data/eda/` |
+| `streaming/tv2_kalman_fit.py` | Ước lượng tham số Kalman từng trạm + dò ngưỡng phát hiện (chỉ train 2000–2018) | `... spark-submit /opt/app/streaming/tv2_kalman_fit.py` (~5 phút). **Ghi đè** `common/kalman_params.json` đang có trên Git: chỉ chạy khi chủ động ước lượng lại | `data/noisy/v1/` → `common/kalman_params.json`, `data/reports/kalman/` |
+| `streaming/tv2_kalman_batch.py` | Kalman dạng batch 2000–2024 + bảng điểm RMSE, Precision/Recall, theo đợt | `... spark-submit /opt/app/streaming/tv2_kalman_batch.py` (~1 phút) | `data/noisy/v1/` → `data/lake/silver_batch/`, `data/reports/kalman/*.csv` |
+| `streaming/tv2_kalman_stream.py` | Kiểm thử "streaming trùng khớp batch" | `... tv2_kalman_stream.py --prepare --stations 5 [--days-per-file 30] [--start-year 2022]` rồi `... --source file --fresh --available-now --verify`. Chế độ Kafka: `--source kafka --topic sandbox` | `readings.parquet` → `data/noisy/stream_input/`, `data/lake/silver_stream/` (xóa được) |
+| `common/kalman.py` | Hàm Kalman + phát hiện lỗi cho một trạm | `KalmanConfig.from_json()`; batch: `df.groupBy("station_id").applyInPandas(make_batch_fn(cfg), schema=output_schema(df.schema))`; streaming: `applyInPandasWithState(make_stateful_fn(cfg, out_schema.fieldNames()), out_schema, STATE_DDL, "append", "NoTimeout")`; pandas trực tiếp: `filter_station(pdf, cfg, state=None)` | `station_id`, `event_time`, `rainfall_mm`, `water_level_m` → thêm `level_filtered`, `innovation`, `innovation_z`, `fault_flag`, `fault_reason` |
+| `common/spark_utils.py` | Tiện ích Spark | `ship_common_package(spark)` (gửi `common/` cho executor, gọi trước `applyInPandas*`); `read_noisy(spark, "readings" \| "ground_truth")`; `read_station_basins(spark)`; `data_dir()` | — |
+| `tests/test_kalman.py` | Kiểm thử nhanh hàm Kalman, không cần Spark | `pip install pytest` rồi `python -m pytest tests -q` (venv) | — |
+| `notebooks/` | EDA, đánh giá Kalman, hình cho báo cáo | `pip install -r notebooks/requirements.txt`, `cd notebooks; jupyter lab` (venv) | Đọc `data/eda/`, `data/reports/` |
+| Dashboard Grafana | Trực quan hóa | Mục 7.2 | PostgreSQL → `infra/grafana/provisioning/dashboards/json/` |
+
+#### TV3: học máy, dự báo và cảnh báo
+
+| Thành phần | Chức năng | Cách chạy / gọi | Đầu vào → đầu ra |
+|---|---|---|---|
+| `ml/config.py` | Đường dẫn, mốc chia train/val/test (2018 / 2019–2021 / 2022–2024), danh sách đặc trưng kịch bản A, B | Import: `from ml.config import FEATURES_SCENARIO_B, ...` | — |
+| `ml/train_models.py` | Huấn luyện mô hình hồi quy + phân loại, chọn ngưỡng trên validation | **Offline** trên máy cá nhân (mục 7.3): `python -m ml.train_models --source raw --forecast-noise 0.0 --save-models` | Dữ liệu lịch sử → `ml/artifacts/` |
+| `ml/run_stage1_baselines.py` | Baseline Persistence, Climatology | `docker exec -w /opt/app -e PYTHONPATH=/opt/app spark-master /opt/spark/bin/spark-submit ml/run_stage1_baselines.py` | CSV gốc → `ml/reports/` |
+| `ml/test_inference_docker.py` | Kiểm thử chấp nhận mô hình trên cụm | `... spark-submit /opt/app/ml/test_inference_docker.py [--send-sandbox] [--write-pg]` | `ml/artifacts/` → `data/lake/_gold_smoke_test/` (xóa được); `--write-pg` ghi bảng thật |
+| `compute_gold_features(df, level_col="level_filtered")` (`ml/inference.py`) | Tính đặc trưng (độ trễ mưa, tổng mưa 3/7 ngày, độ trễ mực nước, tháng, mùa) | Đầu vào phải có đủ **6 ngày liền trước** cho mỗi trạm (cửa sổ đếm theo số dòng) | `station_id`, `event_time`, `rainfall_mm`, `soil_moisture_percent`, cột mực nước, `rainfall_forecast_next`, `monsoon_season` |
+| `FloodPredictor(scenarios=("A", "B"))` + `.predict(df, scenarios=None, alert_scenarios=("B",))` | Nạp 4 mô hình + ngưỡng; dự báo (hồi quy `level_pred` + phân loại `flood_prob`) và cảnh báo | Nạp một lần, gọi nhiều lần; `predictor.thresholds["B"]` là ngưỡng đang dùng | Đặc trưng ngày t → (`predictions_df`, `alerts_df`), `event_time` = t+1 |
+| `write_predictions_to_pg(df, pg)`, `write_alerts_to_pg(df, pg)` | Ghi idempotent vào `predictions`, `flood_alerts` | `pg = get_pg_config_from_env()` (đọc `POSTGRES_*` trong container) | — |
+| `write_alerts_to_kafka(alerts_df, topic=...)`, `format_alerts_for_kafka(alerts_df)` | Gửi cảnh báo JSON (CONTRACT mục 4.1), key = `station_id` | Khi thử luôn dùng `topic="sandbox"` | — |
 
 ---
 
@@ -1051,6 +1287,8 @@ Get-Content backup.sql | docker exec -i postgres psql -U <POSTGRES_USER> -d <POS
 ```
 
 Sao lưu trước khi chạy `docker compose down -v` hoặc trước các thay đổi lớn. Không commit file sao lưu.
+
+Trên PowerShell 5.1, dấu `>` ghi file ở mã hóa UTF-16, nên file sao lưu tiếng Việt có thể lỗi khi khôi phục bằng công cụ khác. Cách an toàn hơn là ghi file bên trong container rồi chép ra (`pg_dump ... -f /tmp/<file>.sql` rồi `docker cp`), như ở mục 7.6, bước F.
 
 ---
 
