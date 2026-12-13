@@ -7,8 +7,7 @@ __pycache__/
 
 .env
 
-data/raw/*
-!data/raw/.gitkeep
+!data/raw/*
 data/noisy/*
 !data/noisy/.gitkeep
 data/lake/*
@@ -17,4 +16,5 @@ data/eda/*
 data/reports/*
 .pytest_cache/
 *.sql
+!final_run.sql
 !infra/postgres/init/*.sql
