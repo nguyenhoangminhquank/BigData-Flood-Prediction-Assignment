@@ -1,0 +1,9 @@
+Source,ForecastNoise,Scenario,Model,Split,n,RMSE,MAE,R2_NSE,RMSE_top5pct,p95_level_m
+silver,0.0,A,LinearRegression,Val,54800,5.3233,1.6184,0.1884,22.699,9.0
+silver,0.0,A,LinearRegression,Test,54800,5.2423,1.6103,0.1949,22.3903,9.05
+silver,0.0,A,GBTRegressor,Val,54800,5.2733,1.605,0.2036,22.3726,9.0
+silver,0.0,A,GBTRegressor,Test,54800,5.1932,1.5955,0.2099,22.0934,9.05
+silver,0.0,B,LinearRegression,Val,54800,1.5182,0.7769,0.934,5.658,9.0
+silver,0.0,B,LinearRegression,Test,54800,1.5019,0.7748,0.9339,5.606,9.05
+silver,0.0,B,GBTRegressor,Val,54800,1.9757,0.7209,0.8882,8.1821,9.0
+silver,0.0,B,GBTRegressor,Test,54800,1.9229,0.7218,0.8917,7.9595,9.05

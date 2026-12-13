@@ -1,5 +1,9 @@
-generated_at_utc: '2026-12-05T05:31:56.526857+00:00'
-source: raw
+generated_at_utc: '2026-12-12T08:06:49.863436+00:00'
+source: silver
+noise_version: v1
+seed: 42
+git_commit: 75425f7
+spark_version: 3.5.3
 forecast_noise_pct: 0.0
 min_recall_target: 0.9
 scenarios:
@@ -19,10 +23,10 @@ scenarios:
     regression_model_path: ml/artifacts/models/reg_scenario_A
     classification_model: RandomForestClassifier
     classification_model_path: ml/artifacts/models/clf_scenario_A
-    alert_threshold: 0.752209
-    val_recall: 0.9023
+    alert_threshold: 0.726605
+    val_recall: 0.9098
     val_precision: 0.0809
-    val_pr_auc: 0.0772
+    val_pr_auc: 0.0787
   B:
     features:
     - rainfall_mm
@@ -40,7 +44,7 @@ scenarios:
     regression_model_path: ml/artifacts/models/reg_scenario_B
     classification_model: RandomForestClassifier
     classification_model_path: ml/artifacts/models/clf_scenario_B
-    alert_threshold: 0.958891
+    alert_threshold: 0.953987
     val_recall: 0.9007
     val_precision: 1.0
-    val_pr_auc: 0.972
+    val_pr_auc: 0.9721

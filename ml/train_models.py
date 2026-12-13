@@ -1,4 +1,5 @@
 import argparse
+import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import List
@@ -111,48 +112,107 @@ def extract_model_explainability(model, feature_cols: List[str], model_name: str
     return rows
 
 
-def load_input_dataframe(spark, source: str, forecast_noise: float) -> DataFrame:
-    """
-    Hỗ trợ chạy trên raw (hiện tại), và sẵn sàng mở rộng cho noisy / silver (thí nghiệm Kalman).
-    """
-    raw_df = load_raw_csv(spark, DATA_RAW_CSV)
+def get_git_commit() -> str:
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(ARTIFACTS_DIR.parent.parent),
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+    except Exception:
+        return "unknown"
 
+
+def apply_deterministic_forecast_noise(df: DataFrame, forecast_noise: float) -> DataFrame:
+    """Cộng nhiễu ±forecast_noise theo hash (station_id, ngày, SEED)."""
+    if forecast_noise <= 0.0:
+        return df
+    u = (
+        F.xxhash64(
+            F.col("station_id"),
+            F.date_format(F.col("event_time"), "yyyy-MM-dd"),
+            F.lit(SEED),
+        ).cast(DoubleType())
+        / F.lit(9223372036854775808.0)
+    )
+    noise_factor = F.lit(1.0) + u * F.lit(forecast_noise)
+    return df.withColumn(
+        "rainfall_forecast_next",
+        F.when(
+            F.col("rainfall_forecast_next").isNotNull(),
+            F.greatest(F.lit(0.0), F.col("rainfall_forecast_next") * noise_factor),
+        ),
+    )
+
+
+def read_parquet_safe(spark, path: Path) -> DataFrame:
+    """Đổi TIMESTAMP(NANOS) từ pandas/pyarrow sang microsecond để Spark 3.5 đọc được."""
+    import tempfile
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    table = pq.read_table(str(path))
+    fields, cols = [], []
+    for field, col in zip(table.schema, table.columns):
+        if pa.types.is_timestamp(field.type) and field.type.unit == "ns":
+            us_type = pa.timestamp("us", tz=field.type.tz)
+            fields.append(pa.field(field.name, us_type, nullable=field.nullable))
+            cols.append(col.cast(us_type, safe=False))
+        else:
+            fields.append(field)
+            cols.append(col)
+    tmp_file = Path(tempfile.gettempdir()) / f"spark_us_{path.stem}.parquet"
+    pq.write_table(pa.Table.from_arrays(cols, schema=pa.schema(fields)), str(tmp_file))
+    return spark.read.parquet(str(tmp_file))
+
+
+def load_input_dataframe(spark, source: str, forecast_noise: float) -> DataFrame:
+    """Đọc raw, noisy (readings + ground_truth) hoặc silver (silver_batch)."""
     if source == "raw":
-        return build_features_and_targets(
-            raw_df,
-            level_input_col="level_input",
-            target_level_col="river_level_m",
-            forecast_noise_pct=forecast_noise,
+        raw_df = load_raw_csv(spark, DATA_RAW_CSV)
+        feat_df = build_features_and_targets(
+            raw_df, level_input_col="level_input",
+            target_level_col="river_level_m", forecast_noise_pct=0.0,
         )
+        return apply_deterministic_forecast_noise(feat_df, forecast_noise)
+
+    readings_df = read_parquet_safe(spark, DATA_NOISY_DIR / "v1" / "readings.parquet").select(
+        "message_id", "station_id",
+        F.to_timestamp("event_time").alias("event_time"),
+        F.col("rainfall_mm").cast(DoubleType()).alias("rainfall_mm"),
+        F.col("rainfall_forecast_next").cast(DoubleType()).alias("rainfall_forecast_next"),
+        F.col("soil_moisture_percent").cast(DoubleType()).alias("soil_moisture_percent"),
+        F.col("monsoon_season").cast("int").alias("monsoon_season"),
+        F.col("water_level_m").cast(DoubleType()).alias("level_noisy"),
+    )
+    gt_df = read_parquet_safe(spark, DATA_NOISY_DIR / "v1" / "ground_truth.parquet").select(
+        "message_id",
+        F.col("level_true").cast(DoubleType()).alias("river_level_m"),
+        F.col("flood_event_occurred").cast("int").alias("flood_event_occurred"),
+    )
+    base_df = readings_df.join(gt_df, on="message_id", how="inner")
 
     if source == "noisy":
-        noisy_df = spark.read.parquet(str(DATA_NOISY_DIR))
-        # Giả định noisy Parquet có station_id, event_time, level_noisy (theo CONTRACT mục 5)
-        joined = raw_df.join(
-            noisy_df.select("station_id", F.to_timestamp("event_time").alias("event_time"), "level_noisy"),
-            on=["station_id", "event_time"],
-            how="inner",
+        feat_df = build_features_and_targets(
+            base_df, level_input_col="level_noisy",
+            target_level_col="river_level_m", forecast_noise_pct=0.0,
         )
-        return build_features_and_targets(
-            joined,
-            level_input_col="level_noisy",
-            target_level_col="river_level_m",
-            forecast_noise_pct=forecast_noise,
-        )
+        return apply_deterministic_forecast_noise(feat_df, forecast_noise)
 
     if source == "silver":
-        silver_df = spark.read.parquet(str(DATA_SILVER_DIR))
-        joined = raw_df.join(
-            silver_df.select("station_id", F.to_timestamp("event_time").alias("event_time"), "level_filtered"),
-            on=["station_id", "event_time"],
-            how="inner",
+        silver_batch_dir = DATA_SILVER_DIR.parent / "silver_batch"
+        silver_path = silver_batch_dir if silver_batch_dir.exists() else DATA_SILVER_DIR
+        print(f"  [Silver Input] Đọc dữ liệu đã lọc Kalman từ: {silver_path}")
+        silver_df = spark.read.parquet(str(silver_path)).select(
+            "message_id", F.col("level_filtered").cast(DoubleType()).alias("level_filtered"),
         )
-        return build_features_and_targets(
-            joined,
-            level_input_col="level_filtered",
-            target_level_col="river_level_m",
-            forecast_noise_pct=forecast_noise,
+        joined = base_df.join(silver_df, on="message_id", how="inner")
+        feat_df = build_features_and_targets(
+            joined, level_input_col="level_filtered",
+            target_level_col="river_level_m", forecast_noise_pct=0.0,
         )
+        return apply_deterministic_forecast_noise(feat_df, forecast_noise)
 
     raise ValueError(f"Nguồn không hợp lệ: {source}")
 
@@ -201,6 +261,10 @@ def main():
     thresholds_config = {
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "source": args.source,
+        "noise_version": "v1" if args.source in ("noisy", "silver") else "none",
+        "seed": SEED,
+        "git_commit": get_git_commit(),
+        "spark_version": spark.version,
         "forecast_noise_pct": args.forecast_noise,
         "min_recall_target": args.min_recall,
         "scenarios": {},

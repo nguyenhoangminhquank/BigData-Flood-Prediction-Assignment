@@ -1,0 +1,9 @@
+Source,ForecastNoise,Scenario,Model,Split,Threshold,TP,FP,FN,TN,Recall_POD,Precision,FAR,F1,CSI,PR_AUC
+silver,0.0,A,LogisticRegression,Val,0.625398,1088,16185,120,37407,0.9007,0.063,0.937,0.1177,0.0626,0.0684
+silver,0.0,A,LogisticRegression,Test,0.625398,1163,16206,128,37303,0.9009,0.067,0.933,0.1247,0.0665,0.0728
+silver,0.0,A,RandomForestClassifier,Val,0.726605,1099,12493,109,41099,0.9098,0.0809,0.9191,0.1485,0.0802,0.0787
+silver,0.0,A,RandomForestClassifier,Test,0.726605,1154,12459,137,41050,0.8939,0.0848,0.9152,0.1549,0.0839,0.0863
+silver,0.0,B,LogisticRegression,Val,0.61236,1087,6,121,53586,0.8998,0.9945,0.0055,0.9448,0.8954,0.9374
+silver,0.0,B,LogisticRegression,Test,0.61236,1135,5,156,53504,0.8792,0.9956,0.0044,0.9338,0.8758,0.9318
+silver,0.0,B,RandomForestClassifier,Val,0.953987,1088,0,120,53592,0.9007,1.0,0.0,0.9477,0.9007,0.9721
+silver,0.0,B,RandomForestClassifier,Test,0.953987,1148,0,143,53509,0.8892,1.0,0.0,0.9414,0.8892,0.9681
