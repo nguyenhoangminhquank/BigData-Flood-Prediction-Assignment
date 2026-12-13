@@ -17,4 +17,5 @@ data/eda/*
 data/reports/*
 .pytest_cache/
 *.sql
+!backup_final_run.sql
 !infra/postgres/init/*.sql
