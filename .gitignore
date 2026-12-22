@@ -18,3 +18,5 @@ data/reports/*
 *.sql
 !final_run.sql
 !infra/postgres/init/*.sql
+
+.venv_dl/

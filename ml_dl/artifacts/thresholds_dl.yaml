@@ -1,0 +1,55 @@
+scenarios:
+  B:
+    updated_at_utc: '2026-12-22T06:33:03.099385+00:00'
+    source: silver
+    forecast_noise_pct: 0.0
+    preprocess_path: ml_dl/artifacts/preprocess_scenario_B.json
+    models:
+      resmlp:
+        regression_onnx_path: ml_dl/artifacts/onnx/resmlp_reg_scenario_B.onnx
+        alert_threshold: 0.999694
+        val_recall: 0.9007
+        val_precision: 1.0
+        val_pr_auc: 0.97
+        classification_onnx_path: ml_dl/artifacts/onnx/resmlp_clf_scenario_B.onnx
+      bigru:
+        regression_onnx_path: ml_dl/artifacts/onnx/bigru_reg_scenario_B.onnx
+        alert_threshold: 1.0
+        val_recall: 0.9081
+        val_precision: 1.0
+        val_pr_auc: 0.971
+        classification_onnx_path: ml_dl/artifacts/onnx/bigru_clf_scenario_B.onnx
+      tft:
+        regression_onnx_path: ml_dl/artifacts/onnx/tft_reg_scenario_B.onnx
+        alert_threshold: 0.992891
+        val_recall: 0.9007
+        val_precision: 1.0
+        val_pr_auc: 0.9734
+        classification_onnx_path: ml_dl/artifacts/onnx/tft_clf_scenario_B.onnx
+  A:
+    updated_at_utc: '2026-12-22T06:37:01.581920+00:00'
+    source: silver
+    forecast_noise_pct: 0.0
+    preprocess_path: ml_dl/artifacts/preprocess_scenario_A.json
+    models:
+      resmlp:
+        regression_onnx_path: ml_dl/artifacts/onnx/resmlp_reg_scenario_A.onnx
+        alert_threshold: 0.709639
+        val_recall: 0.9073
+        val_precision: 0.0806
+        val_pr_auc: 0.0827
+        classification_onnx_path: ml_dl/artifacts/onnx/resmlp_clf_scenario_A.onnx
+      bigru:
+        regression_onnx_path: ml_dl/artifacts/onnx/bigru_reg_scenario_A.onnx
+        alert_threshold: 0.73075
+        val_recall: 0.9007
+        val_precision: 0.0807
+        val_pr_auc: 0.0823
+        classification_onnx_path: ml_dl/artifacts/onnx/bigru_clf_scenario_A.onnx
+      tft:
+        regression_onnx_path: ml_dl/artifacts/onnx/tft_reg_scenario_A.onnx
+        alert_threshold: 0.775554
+        val_recall: 0.918
+        val_precision: 0.0809
+        val_pr_auc: 0.0809
+        classification_onnx_path: ml_dl/artifacts/onnx/tft_clf_scenario_A.onnx

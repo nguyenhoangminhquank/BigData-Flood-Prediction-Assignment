@@ -1,0 +1,7 @@
+Source,ForecastNoise,Scenario,Model,Split,TrainSec,n,RMSE,MAE,R2_NSE,RMSE_top5pct,p95_level_m,PI80_Coverage
+silver,0.0,A,ResidualMLP+Emb,Val,7.6,54800,5.2498,1.6115,0.2106,22.5433,9.03,
+silver,0.0,A,ResidualMLP+Emb,Test,7.6,54800,5.1778,1.6071,0.2146,22.1913,9.07,
+silver,0.0,A,BiGRU+Attention,Val,15.1,54800,5.242,1.6044,0.213,22.5157,9.03,
+silver,0.0,A,BiGRU+Attention,Test,15.1,54800,5.1659,1.5963,0.2182,22.1488,9.07,
+silver,0.0,A,TFT,Val,19.7,54800,5.3172,1.3038,0.1903,23.4129,9.03,0.7875
+silver,0.0,A,TFT,Test,19.7,54800,5.2413,1.2994,0.1952,23.048,9.07,0.7906

@@ -1,12 +1,9 @@
-"""Tầng Gold (TV1 + module ml/ của TV3, CONTRACT mục 7.1).
+"""Tầng Gold (TV1 + module ml/ & ml_dl/ của TV3, CONTRACT mục 7.1).
 
 Không phải truy vấn streaming riêng: được gọi trong foreachBatch của Silver, ngay sau khi lô
-Silver đã ghi xong sensor_readings. Mỗi lô:
-  1. lấy lịch sử 6 ngày trước từ sensor_readings (chỉ cần mưa + mực nước đã lọc),
-  2. gộp với lô mới, tính đặc trưng bằng compute_gold_features,
-  3. chỉ dự báo các dòng MỚI có đủ 6 ngày lịch sử liền trước,
-  4. ghi predictions (A, B) và flood_alerts (chỉ B) vào PostgreSQL (idempotent), Parquet gold/,
-     topic cảnh báo (key = station_id) và pipeline_metrics (stage = 'gold').
+Silver đã ghi xong sensor_readings. Hỗ trợ 2 backend:
+  - onnx (mặc định): Deep Learning ONNX (A: BiGRU+Attention; B: ResidualMLP+Emb + TFT)
+  - mllib          : Spark MLlib PipelineModel (A: GBT + RF; B: Linear + RF)
 """
 import os
 import time
@@ -23,15 +20,25 @@ NEW_COLS = ["station_id", "event_time", "basin", "rainfall_mm", "level_filtered"
             "soil_moisture_percent", "rainfall_forecast_next", "monsoon_season"]
 
 
-def make_gold_step(spark, topic="sensor-raw", alert_topic="flood-alerts"):
+def make_gold_step(spark, topic="sensor-raw", alert_topic="flood-alerts", backend="onnx"):
     """Nạp mô hình một lần; trả về hàm run(silver_df, batch_id) để Silver gọi mỗi lô."""
     root = LAKE if topic == "sensor-raw" else os.path.join(LAKE, f"_{topic}")
     out_dir = os.path.join(root, "gold")
-    predictor = FloodPredictor(scenarios=("A", "B"))      # 4 PipelineModel + ngưỡng từ ml/artifacts
+
+    if backend == "onnx":
+        from ml_dl.spark_inference import SparkONNXFloodPredictor
+        predictor = SparkONNXFloodPredictor()
+        model_info = f"ONNX [{predictor.describe()}]"
+    elif backend == "mllib":
+        predictor = FloodPredictor(scenarios=("A", "B"))
+        model_info = f"Spark MLlib (ngưỡng B = {predictor.thresholds['B']:.4f})"
+    else:
+        raise ValueError(f"backend không hợp lệ: {backend} (chọn 'onnx' hoặc 'mllib')")
+
     thr_b = predictor.thresholds["B"]
     pg = get_pg_config_from_env()
     jdbc_url = f"jdbc:postgresql://{pg['host']}:{pg['port']}/{pg['dbname']}"
-    print(f"[gold] đã nạp mô hình A, B (ngưỡng B = {thr_b:.4f}) -> {out_dir} | cảnh báo -> topic {alert_topic}")
+    print(f"[gold] đã nạp {model_info} -> {out_dir} | cảnh báo -> topic {alert_topic}")
 
     def load_history(lo, hi):
         q = ("(SELECT station_id, event_time, rainfall_mm, level_filtered FROM sensor_readings "
@@ -45,7 +52,6 @@ def make_gold_step(spark, topic="sensor-raw", alert_topic="flood-alerts"):
         new = silver_df.select(*NEW_COLS).withColumn("is_new", F.lit(True))
 
         # Lịch sử: từ 6 ngày trước ngày sớm nhất của lô; bỏ các dòng chính là lô mới
-        # (Silver vừa ghi chúng vào sensor_readings nhưng bảng thiếu cột độ ẩm, dự báo mưa...)
         b = new.select(F.date_format(F.expr("min(event_time) - INTERVAL 6 DAYS"), TS_FMT).alias("lo"),
                        F.date_format(F.max("event_time"), TS_FMT).alias("hi")).first()
         hist = (load_history(b["lo"], b["hi"])
@@ -53,20 +59,25 @@ def make_gold_step(spark, topic="sensor-raw", alert_topic="flood-alerts"):
                 .withColumn("is_new", F.lit(False)))
         combined = new.unionByName(hist, allowMissingColumns=True)
 
-        # Đặc trưng + điều kiện đủ lịch sử: đúng 6 dòng liền trước, dòng xa nhất cách đúng 6 ngày
-        w_prev = Window.partitionBy("station_id").orderBy("event_time").rowsBetween(-6, -1)
-        ready = (compute_gold_features(combined, level_col="level_filtered")
-                 .withColumn("n_prev", F.count("*").over(w_prev))
-                 .withColumn("first_prev", F.min("event_time").over(w_prev))
-                 .filter(F.col("is_new") & (F.col("n_prev") == 6)
-                         & (F.datediff("event_time", "first_prev") == 6))
-                 .persist())
+        ready = None
+        if backend == "onnx":
+            preds = predictor.predict_from_combined(spark, combined).persist()
+        else:
+            w_prev = Window.partitionBy("station_id").orderBy("event_time").rowsBetween(-6, -1)
+            ready = (compute_gold_features(combined, level_col="level_filtered")
+                     .withColumn("n_prev", F.count("*").over(w_prev))
+                     .withColumn("first_prev", F.min("event_time").over(w_prev))
+                     .filter(F.col("is_new") & (F.col("n_prev") == 6)
+                             & (F.datediff("event_time", "first_prev") == 6))
+                     .persist())
+            preds, _ = predictor.predict(ready)
+            preds = preds.persist()
 
-        preds, _ = predictor.predict(ready)     # event_time đầu ra = ngày t+1
-        preds = preds.persist()
         n = preds.count()
         if n == 0:                              # chưa trạm nào đủ 7 ngày (giai đoạn làm nóng)
-            preds.unpersist(); ready.unpersist()
+            preds.unpersist()
+            if ready is not None:
+                ready.unpersist()
             print(f"[gold] batch {batch_id}: chưa đủ lịch sử, không dự báo")
             return
 
@@ -88,8 +99,11 @@ def make_gold_step(spark, topic="sensor-raw", alert_topic="flood-alerts"):
                                          - F.unix_millis("sent_at"))).first()[0]
         elapsed = time.time() - t0
         write_metrics(pg, batch_id, n, n / elapsed if elapsed > 0 else None, latency, stage="gold")
-        print(f"[gold] batch {batch_id}: {n // 2} trạm-ngày ({n} dòng A+B), {n_alert} cảnh báo B, "
+        print(f"[gold:{backend}] batch {batch_id}: {n // 2} trạm-ngày ({n} dòng A+B), {n_alert} cảnh báo B, "
               f"{elapsed:.1f} s, trễ TB {latency:.0f} ms")
-        alerts.unpersist(); preds.unpersist(); ready.unpersist()
+        alerts.unpersist()
+        preds.unpersist()
+        if ready is not None:
+            ready.unpersist()
 
     return run

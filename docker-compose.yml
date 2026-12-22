@@ -133,6 +133,7 @@ services:
       - ./common:/opt/app/common
       - ./data:/opt/app/data
       - ./ml:/opt/app/ml
+      - ./ml_dl:/opt/app/ml_dl
       - spark_ivy:/tmp/.ivy2
     deploy:
       resources:
@@ -156,6 +157,7 @@ services:
       - ./common:/opt/app/common
       - ./data:/opt/app/data
       - ./ml:/opt/app/ml
+      - ./ml_dl:/opt/app/ml_dl
     deploy:
       resources:
         limits:
