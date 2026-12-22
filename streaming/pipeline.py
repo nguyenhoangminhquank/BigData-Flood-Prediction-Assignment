@@ -23,6 +23,8 @@ def main():
     ap.add_argument("--alert-topic", default=None,
                     help="mặc định: flood-alerts khi --topic sensor-raw, sandbox khi chạy thử")
     ap.add_argument("--no-gold", action="store_true", help="chỉ chạy Bronze + Silver")
+    ap.add_argument("--backend", choices=["onnx", "mllib"], default="onnx",
+                    help="mô hình tầng Gold: onnx (Deep Learning, mặc định) hoặc mllib (Spark MLlib)")
     args = ap.parse_args()
     alert_topic = args.alert_topic or ("flood-alerts" if args.topic == "sensor-raw" else "sandbox")
 
@@ -33,7 +35,7 @@ def main():
     assert spark.conf.get("spark.sql.shuffle.partitions") == "10", \
         "Thêm --conf spark.sql.shuffle.partitions=10 (số này bị khóa trong checkpoint Silver)"
 
-    gold = None if args.no_gold else make_gold_step(spark, args.topic, alert_topic)  # nạp mô hình trước
+    gold = None if args.no_gold else make_gold_step(spark, args.topic, alert_topic, backend=args.backend)  # nạp mô hình trước
     start_bronze(spark, args.topic, args.trigger)
     start_silver(spark, args.topic, args.trigger, gold=gold)
     spark.streams.awaitAnyTermination()
